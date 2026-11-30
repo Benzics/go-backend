@@ -1,0 +1,40 @@
+services:
+  app:
+    build: .
+    command: ["sh", "-c", "/app/migrate up && /app/api"]
+    ports:
+      - "${FORWARD_APP_PORT:-8080}:8080"
+    environment:
+      APP_ENV: ${APP_ENV:-local}
+      HTTP_ADDR: ":8080"
+      DATABASE_URL: postgres://${DB_USERNAME:-munchdash}:${DB_PASSWORD:-secret}@pgsql:5432/${DB_DATABASE:-munchdash}?sslmode=disable
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000}
+      BCRYPT_COST: ${BCRYPT_COST:-12}
+      TOKEN_TTL: ${TOKEN_TTL:-168h}
+      AUTH_COOKIE_NAME: ${AUTH_COOKIE_NAME:-munchdash_admin_token}
+      AUTH_COOKIE_DOMAIN: ${AUTH_COOKIE_DOMAIN:-}
+      AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-true}
+      AUTH_COOKIE_SAMESITE: ${AUTH_COOKIE_SAMESITE:-lax}
+    depends_on:
+      pgsql:
+        condition: service_healthy
+
+  pgsql:
+    image: postgres:17-alpine
+    ports:
+      - "${FORWARD_DB_PORT:-5433}:5432"
+    environment:
+      POSTGRES_DB: ${DB_DATABASE:-munchdash}
+      POSTGRES_USER: ${DB_USERNAME:-munchdash}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-secret}
+    volumes:
+      - pgsql-data:/var/lib/postgresql/data
+      - ./docker/pgsql/create-testing-database.sql:/docker-entrypoint-initdb.d/10-create-testing-database.sql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-q", "-d", "${DB_DATABASE:-munchdash}", "-U", "${DB_USERNAME:-munchdash}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  pgsql-data:

@@ -1,0 +1,116 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/munchdash/go-backend/internal/auth"
+	"github.com/munchdash/go-backend/internal/config"
+	"github.com/munchdash/go-backend/internal/database"
+	"github.com/munchdash/go-backend/internal/http/router"
+	"github.com/munchdash/go-backend/internal/user"
+)
+
+func main() {
+	if err := run(); err != nil {
+		slog.Error("server stopped", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+
+	if cfg.IsProduction() {
+		slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	pool, err := database.Connect(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+
+	users := user.NewRepository(pool)
+	tokens := auth.NewTokenService(pool, cfg.TokenTTL)
+	throttle := auth.NewLoginThrottle(cfg.LoginMaxAttempts, cfg.LoginDecay)
+
+	sameSite, err := config.ParseSameSite(cfg.AuthCookieSameSite)
+	if err != nil {
+		return err
+	}
+
+	cookie := auth.CookieConfig{
+		Name:     cfg.AuthCookieName,
+		Domain:   cfg.AuthCookieDomain,
+		Secure:   cfg.AuthCookieSecure,
+		SameSite: sameSite,
+		MaxAge:   cfg.TokenTTL,
+	}
+
+	authHandler, err := auth.NewHandler(auth.HandlerOptions{
+		Users:      users,
+		Tokens:     tokens,
+		Throttle:   throttle,
+		Cookie:     cookie,
+		BcryptCost: cfg.BcryptCost,
+	})
+	if err != nil {
+		return err
+	}
+
+	handler, err := router.New(router.Options{
+		DB:                 pool,
+		Users:              users,
+		Tokens:             tokens,
+		AuthHandler:        authHandler,
+		AuthCookie:         cookie,
+		CORSAllowedOrigins: cfg.CORSAllowedOrigins,
+		APIRateLimit:       cfg.APIRateLimit,
+		RequestTimeout:     cfg.RequestTimeout,
+	})
+	if err != nil {
+		return err
+	}
+
+	server := &http.Server{
+		Addr:              cfg.HTTPAddr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	serverErr := make(chan error, 1)
+	go func() {
+		slog.Info("http server listening", "addr", cfg.HTTPAddr, "env", cfg.AppEnv)
+		serverErr <- server.ListenAndServe()
+	}()
+
+	select {
+	case err := <-serverErr:
+		if !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+	case <-ctx.Done():
+		slog.Info("shutting down")
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+	defer cancel()
+
+	return server.Shutdown(shutdownCtx)
+}
