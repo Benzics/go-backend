@@ -77,3 +77,38 @@ func TestValidationErrorsResponseMessage(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateOneOfAndOmitNil(t *testing.T) {
+	type partialUpdate struct {
+		Email    *string `json:"email" validate:"omitnil,email,max=255"`
+		Password string  `json:"password" validate:"omitempty,min=6"`
+		Role     *string `json:"role" validate:"omitnil,oneof=customer admin"`
+	}
+
+	t.Run("nil and empty optional fields pass", func(t *testing.T) {
+		if err := Validate(&partialUpdate{}); err != nil {
+			t.Fatalf("expected nil error, got %v", err)
+		}
+	})
+
+	t.Run("empty password passes while invalid email and role fail", func(t *testing.T) {
+		badEmail := "not-an-email"
+		badRole := "superuser"
+		err := Validate(&partialUpdate{Email: &badEmail, Password: "", Role: &badRole})
+
+		var errs ValidationErrors
+		if !errors.As(err, &errs) {
+			t.Fatalf("expected ValidationErrors, got %v", err)
+		}
+		if _, hasPassword := errs["password"]; hasPassword {
+			t.Fatalf("empty password should be ignored on partial update, got %v", errs)
+		}
+		want := ValidationErrors{
+			"email": {"The email field must be a valid email address."},
+			"role":  {"The selected role is invalid."},
+		}
+		if !reflect.DeepEqual(errs, want) {
+			t.Fatalf("errors = %#v\nwant %#v", errs, want)
+		}
+	})
+}

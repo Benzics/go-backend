@@ -49,3 +49,10 @@ func (u *User) IsActive() bool {
 func (u *User) CanAccessSystem() bool {
 	return u.IsActive()
 }
+
+// SearchResult contains only the fields needed by the admin combobox search.
+type SearchResult struct {
+	ID    int64  `json:"id"`
+	Name  string `json:"name"`
+	Email string `json:"email"`
+}

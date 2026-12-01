@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -73,11 +74,21 @@ func newTestApp(t *testing.T) *testApp {
 		t.Fatal(err)
 	}
 
+	userHandler, err := user.NewHandler(user.HandlerOptions{
+		Users:       users,
+		CurrentUser: auth.UserFromContext,
+		BcryptCost:  bcrypt.MinCost,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	handler, err := router.New(router.Options{
 		DB:                 pool,
 		Users:              users,
 		Tokens:             tokens,
 		AuthHandler:        authHandler,
+		UserHandler:        userHandler,
 		AuthCookie:         cookie,
 		CORSAllowedOrigins: []string{frontendOrigin},
 		RequestTimeout:     10 * time.Second,
@@ -133,7 +144,8 @@ type request struct {
 
 type response struct {
 	*http.Response
-	body map[string]any
+	body    map[string]any
+	rawBody []byte
 }
 
 func (r response) authCookie() *http.Cookie {
@@ -181,15 +193,30 @@ func (a *testApp) do(r request) response {
 	}
 	defer res.Body.Close()
 
-	var decoded map[string]any
-	_ = json.NewDecoder(res.Body).Decode(&decoded)
+	rawBody, err := io.ReadAll(res.Body)
+	if err != nil {
+		a.t.Fatal(err)
+	}
 
-	return response{Response: res, body: decoded}
+	var decoded map[string]any
+	_ = json.Unmarshal(rawBody, &decoded)
+
+	return response{Response: res, body: decoded, rawBody: rawBody}
 }
 
 func (a *testApp) post(path, cookie string, body any) response {
 	a.t.Helper()
 	return a.do(request{method: http.MethodPost, path: path, cookie: cookie, origin: frontendOrigin, body: body})
+}
+
+func (a *testApp) put(path, cookie string, body any) response {
+	a.t.Helper()
+	return a.do(request{method: http.MethodPut, path: path, cookie: cookie, origin: frontendOrigin, body: body})
+}
+
+func (a *testApp) delete(path, cookie string) response {
+	a.t.Helper()
+	return a.do(request{method: http.MethodDelete, path: path, cookie: cookie, origin: frontendOrigin})
 }
 
 func (a *testApp) get(path, cookie string) response {
@@ -528,4 +555,188 @@ func TestAdminRegister(t *testing.T) {
 func TestHealth(t *testing.T) {
 	app := newTestApp(t)
 	expectStatus(t, app.get("/health", ""), http.StatusOK)
+}
+
+func TestAdminUsersRoutesMatchWithoutTrailingSlash(t *testing.T) {
+	authHandler, err := auth.NewHandler(auth.HandlerOptions{BcryptCost: bcrypt.MinCost})
+	if err != nil {
+		t.Fatal(err)
+	}
+	userHandler, err := user.NewHandler(user.HandlerOptions{
+		Users:       user.NewRepository(nil),
+		CurrentUser: auth.UserFromContext,
+		BcryptCost:  bcrypt.MinCost,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h, err := router.New(router.Options{
+		AuthHandler:        authHandler,
+		UserHandler:        userHandler,
+		AuthCookie:         auth.CookieConfig{Name: cookieName},
+		CORSAllowedOrigins: []string{frontendOrigin},
+		RequestTimeout:     5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		method string
+		target string
+	}{
+		{http.MethodGet, "/api/admin/users?page=1&per_page=20"},
+		{http.MethodGet, "/api/admin/users/?page=1&per_page=20"},
+		{http.MethodPost, "/api/admin/users/add"},
+		{http.MethodGet, "/api/admin/users/search?q=ada"},
+		{http.MethodPut, "/api/admin/users/1"},
+		{http.MethodDelete, "/api/admin/users/1"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.method+" "+tt.target, func(t *testing.T) {
+			req := httptest.NewRequest(tt.method, tt.target, nil)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			// Auth middleware should intercept all matched routes with 401, never 404.
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401 (route did not match!), body = %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	t.Run("unknown route returns 404", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/admin/does-not-exist", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("status = %d, want 404, body = %s", rec.Code, rec.Body.String())
+		}
+	})
+}
+
+func TestAdminUsersCRUDAndSearch(t *testing.T) {
+	app := newTestApp(t)
+	admin := app.createUser("admin@munchdash.com", user.RoleAdmin, user.StatusActive)
+	rider := app.createUser("rider@munchdash.com", user.RoleRider, user.StatusActive)
+	session := app.login(admin.Email)
+
+	t.Run("requires admin auth across user endpoints", func(t *testing.T) {
+		expectStatus(t, app.get("/api/admin/users", ""), http.StatusUnauthorized)
+		expectStatus(t, app.post("/api/admin/users/add", "", map[string]any{}), http.StatusUnauthorized)
+		expectStatus(t, app.get("/api/admin/users/search?q=admin", ""), http.StatusUnauthorized)
+		expectStatus(t, app.put(fmt.Sprintf("/api/admin/users/%d", rider.ID), "", map[string]any{}), http.StatusUnauthorized)
+		expectStatus(t, app.delete(fmt.Sprintf("/api/admin/users/%d", rider.ID), ""), http.StatusUnauthorized)
+
+		riderToken := app.bearerToken(rider)
+		expectStatus(t, app.do(request{method: http.MethodGet, path: "/api/admin/users", bearer: riderToken}), http.StatusForbidden)
+	})
+
+	var createdID int64
+
+	t.Run("adds a user and returns 201 bare user JSON", func(t *testing.T) {
+		res := app.post("/api/admin/users/add", session, map[string]any{
+			"name":     "Zara Kitchen",
+			"email":    "Zara@MunchDash.com",
+			"password": testPassword,
+			"role":     "kitchen",
+		})
+		expectStatus(t, res, http.StatusCreated)
+
+		if res.body["email"] != "zara@munchdash.com" || res.body["role"] != "kitchen" || res.body["status"] != "active" {
+			t.Fatalf("unexpected user payload: %v", res.body)
+		}
+		if _, leaked := res.body["password"]; leaked {
+			t.Fatal("password must not be serialized")
+		}
+		createdID = int64(res.body["id"].(float64))
+	})
+
+	t.Run("rejects duplicate email when adding user", func(t *testing.T) {
+		res := app.post("/api/admin/users/add", session, map[string]any{
+			"name":     "Another Zara",
+			"email":    "zara@munchdash.com",
+			"password": testPassword,
+			"role":     "customer",
+		})
+		expectStatus(t, res, http.StatusUnprocessableEntity)
+		expectFieldError(t, res, "email", "The email has already been taken.")
+	})
+
+	t.Run("lists users with pagination, sorting, and search", func(t *testing.T) {
+		res := app.get("/api/admin/users?page=1&per_page=2&sort=email:asc", session)
+		expectStatus(t, res, http.StatusOK)
+
+		if res.body["total"] != float64(3) || res.body["per_page"] != float64(2) || res.body["last_page"] != float64(2) {
+			t.Fatalf("unexpected pagination metadata: %v", res.body)
+		}
+		data := res.body["data"].([]any)
+		if len(data) != 2 {
+			t.Fatalf("expected 2 users on page 1, got %d", len(data))
+		}
+		first := data[0].(map[string]any)
+		if first["email"] != "admin@munchdash.com" {
+			t.Fatalf("expected sorted first user to be admin@munchdash.com, got %v", first["email"])
+		}
+
+		filtered := app.get("/api/admin/users?search=zara", session)
+		expectStatus(t, filtered, http.StatusOK)
+		if filtered.body["total"] != float64(1) {
+			t.Fatalf("expected 1 filtered user, got %v", filtered.body["total"])
+		}
+	})
+
+	t.Run("updates user with empty password leaving password intact", func(t *testing.T) {
+		res := app.put(fmt.Sprintf("/api/admin/users/%d", createdID), session, map[string]any{
+			"name":     "Zara Updated",
+			"password": "",
+			"role":     "admin",
+		})
+		expectStatus(t, res, http.StatusOK)
+		if res.body["name"] != "Zara Updated" || res.body["role"] != "admin" {
+			t.Fatalf("unexpected updated user: %v", res.body)
+		}
+
+		// Original password should still work after promoting to admin.
+		app.login("zara@munchdash.com")
+	})
+
+	t.Run("searches users and returns only id, name, and email", func(t *testing.T) {
+		empty := app.get("/api/admin/users/search", session)
+		expectStatus(t, empty, http.StatusOK)
+		if strings.TrimSpace(string(empty.rawBody)) != "[]" {
+			t.Fatalf("expected [], got %s", string(empty.rawBody))
+		}
+
+		res := app.get("/api/admin/users/search?q=zara", session)
+		expectStatus(t, res, http.StatusOK)
+
+		var items []map[string]any
+		if err := json.Unmarshal(res.rawBody, &items); err != nil {
+			t.Fatal(err)
+		}
+		if len(items) != 1 || len(items[0]) != 3 || items[0]["email"] != "zara@munchdash.com" {
+			t.Fatalf("unexpected search results: %v", items)
+		}
+	})
+
+	t.Run("prevents self-deletion and deletes other users along with their tokens", func(t *testing.T) {
+		selfRes := app.delete(fmt.Sprintf("/api/admin/users/%d", admin.ID), session)
+		expectStatus(t, selfRes, http.StatusForbidden)
+		if selfRes.body["message"] != "You cannot delete your own account." {
+			t.Fatalf("unexpected message: %v", selfRes.body)
+		}
+
+		targetSession := app.login("zara@munchdash.com")
+		delRes := app.delete(fmt.Sprintf("/api/admin/users/%d", createdID), session)
+		expectStatus(t, delRes, http.StatusNoContent)
+
+		// Deleted user's session must no longer authenticate.
+		expectStatus(t, app.get("/api/admin/user", targetSession), http.StatusUnauthorized)
+
+		// Deleting again returns 404.
+		expectStatus(t, app.delete(fmt.Sprintf("/api/admin/users/%d", createdID), session), http.StatusNotFound)
+	})
 }

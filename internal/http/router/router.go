@@ -25,6 +25,7 @@ type Options struct {
 	Users              *user.Repository
 	Tokens             *auth.TokenService
 	AuthHandler        *auth.Handler
+	UserHandler        *user.Handler
 	AuthCookie         auth.CookieConfig
 	CORSAllowedOrigins []string
 	APIRateLimit       int
@@ -81,6 +82,16 @@ func New(opts Options) (http.Handler, error) {
 
 					r.Get("/user", opts.AuthHandler.CurrentUser)
 					r.Post("/register", opts.AuthHandler.AdminRegister)
+
+					if opts.UserHandler != nil {
+						r.Route("/users", func(r chi.Router) {
+							r.Get("/", opts.UserHandler.AdminList)
+							r.Post("/add", opts.UserHandler.AdminStore)
+							r.Get("/search", opts.UserHandler.AdminSearch)
+							r.Put("/{id}", opts.UserHandler.AdminUpdate)
+							r.Delete("/{id}", opts.UserHandler.AdminDestroy)
+						})
+					}
 				})
 			})
 		})

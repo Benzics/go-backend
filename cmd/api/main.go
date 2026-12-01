@@ -71,11 +71,21 @@ func run() error {
 		return err
 	}
 
+	userHandler, err := user.NewHandler(user.HandlerOptions{
+		Users:       users,
+		CurrentUser: auth.UserFromContext,
+		BcryptCost:  cfg.BcryptCost,
+	})
+	if err != nil {
+		return err
+	}
+
 	handler, err := router.New(router.Options{
 		DB:                 pool,
 		Users:              users,
 		Tokens:             tokens,
 		AuthHandler:        authHandler,
+		UserHandler:        userHandler,
 		AuthCookie:         cookie,
 		CORSAllowedOrigins: cfg.CORSAllowedOrigins,
 		APIRateLimit:       cfg.APIRateLimit,

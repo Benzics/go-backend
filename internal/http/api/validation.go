@@ -109,6 +109,8 @@ func translate(fe validator.FieldError) (field, message string) {
 		return field, fmt.Sprintf("The %s field must be at least %s characters.", attribute, fe.Param())
 	case "max":
 		return field, fmt.Sprintf("The %s field must not be greater than %s characters.", attribute, fe.Param())
+	case "oneof":
+		return field, fmt.Sprintf("The selected %s is invalid.", attribute)
 	case "eqfield":
 		// Laravel reports a failed "confirmed" rule on the original field, not the *_confirmation one.
 		original := strings.TrimSuffix(field, "_confirmation")
