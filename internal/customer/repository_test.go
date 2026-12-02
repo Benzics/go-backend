@@ -1,6 +1,9 @@
 package customer
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+)
 
 func TestCustomerOrderByClause(t *testing.T) {
 	tests := []struct {
@@ -57,4 +60,42 @@ func TestLikePatternEscapesWildcards(t *testing.T) {
 	if got != want {
 		t.Fatalf("likePattern = %q, want %q", got, want)
 	}
+}
+
+func TestBuildAddressUpdateClauses(t *testing.T) {
+	strPtr := func(s string) *string { return &s }
+	boolPtr := func(b bool) *bool { return &b }
+
+	t.Run("empty params produces no clauses", func(t *testing.T) {
+		clauses, args := buildAddressUpdateClauses(UpdateAddressParams{})
+		if len(clauses) != 0 || len(args) != 0 {
+			t.Fatalf("got clauses=%v args=%v, want empty", clauses, args)
+		}
+	})
+
+	t.Run("partial update with nullable nil, string value, numeric cast, and bool", func(t *testing.T) {
+		lat := "6.60180000"
+		clauses, args := buildAddressUpdateClauses(UpdateAddressParams{
+			Label:     NullableField[string]{Set: true, Value: nil},
+			City:      strPtr("Ikeja"),
+			Latitude:  NullableField[string]{Set: true, Value: &lat},
+			IsDefault: boolPtr(true),
+		})
+
+		wantClauses := []string{
+			"label = $1",
+			"city = $2",
+			"latitude = $3::numeric",
+			"is_default = $4",
+		}
+		if !reflect.DeepEqual(clauses, wantClauses) {
+			t.Fatalf("clauses = %v, want %v", clauses, wantClauses)
+		}
+		if len(args) != 4 {
+			t.Fatalf("len(args) = %d, want 4", len(args))
+		}
+		if args[0] != (*string)(nil) || args[1] != "Ikeja" || args[2] != &lat || args[3] != true {
+			t.Fatalf("unexpected args: %#v", args)
+		}
+	})
 }
