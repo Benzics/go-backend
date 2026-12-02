@@ -29,6 +29,8 @@ type Config struct {
 	AuthCookieDomain   string `env:"AUTH_COOKIE_DOMAIN"`
 	AuthCookieSecure   bool   `env:"AUTH_COOKIE_SECURE" envDefault:"true"`
 	AuthCookieSameSite string `env:"AUTH_COOKIE_SAMESITE" envDefault:"lax"`
+
+	StorageDir string `env:"STORAGE_DIR" envDefault:"./storage/app/public"`
 }
 
 // Load reads configuration from the environment, loading a .env file first if one exists.

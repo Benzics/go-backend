@@ -24,6 +24,7 @@ type Handlers struct {
 	Users     *UserHandler
 	Customers *CustomerHandler
 	Riders    *RiderHandler
+	Kitchens  *KitchenHandler
 }
 
 // RouteOptions configures the /api/admin route group.
@@ -93,6 +94,36 @@ func RegisterRoutes(r chi.Router, opts RouteOptions) {
 						r.Put("/delivery-status", opts.Handlers.Riders.UpdateDeliveryStatus)
 					})
 				})
+			}
+
+			if opts.Handlers.Kitchens != nil {
+				r.Route("/kitchens", func(r chi.Router) {
+					r.Get("/", opts.Handlers.Kitchens.List)
+					r.Post("/add", opts.Handlers.Kitchens.Store)
+					r.Route("/{slug}", func(r chi.Router) {
+						r.Get("/", opts.Handlers.Kitchens.Show)
+						r.Put("/", opts.Handlers.Kitchens.Update)
+						r.Delete("/", opts.Handlers.Kitchens.Destroy)
+
+						r.Route("/menus", func(r chi.Router) {
+							r.Get("/", opts.Handlers.Kitchens.ListMenus)
+							r.Post("/", opts.Handlers.Kitchens.StoreMenu)
+							r.Route("/{menuSlug}", func(r chi.Router) {
+								r.Get("/", opts.Handlers.Kitchens.ShowMenu)
+								r.Put("/", opts.Handlers.Kitchens.UpdateMenu)
+								r.Delete("/", opts.Handlers.Kitchens.DestroyMenu)
+								r.Get("/products", opts.Handlers.Kitchens.ListMenuProducts)
+							})
+						})
+
+						r.Route("/products/{productSlug}", func(r chi.Router) {
+							r.Put("/", opts.Handlers.Kitchens.UpdateProduct)
+							r.Delete("/", opts.Handlers.Kitchens.DestroyProduct)
+						})
+					})
+				})
+
+				r.Post("/products", opts.Handlers.Kitchens.StoreProduct)
 			}
 		})
 	})

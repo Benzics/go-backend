@@ -1,7 +1,7 @@
 -include .env
 export
 
-.PHONY: run build test test-integration migrate-up migrate-down seed-admin up down fmt vet
+.PHONY: run build test test-integration migrate-up migrate-down seed-admin up down logs fmt vet
 
 run:
 	go run ./cmd/api
@@ -33,6 +33,9 @@ up:
 
 down:
 	docker compose down
+
+logs:
+	docker compose logs -f app
 
 fmt:
 	gofmt -w .

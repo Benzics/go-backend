@@ -26,6 +26,7 @@ type Options struct {
 	Users              *user.Repository
 	Tokens             *auth.TokenService
 	Admin              admin.Handlers
+	Storage            http.Handler
 	AuthCookie         auth.CookieConfig
 	CORSAllowedOrigins []string
 	APIRateLimit       int
@@ -63,17 +64,27 @@ func New(opts Options) (http.Handler, error) {
 
 	r.Get("/health", health(opts.DB))
 
-	r.Route("/api", func(r chi.Router) {
-		if opts.APIRateLimit > 0 {
-			r.Use(httprate.LimitByIP(opts.APIRateLimit, time.Minute))
-		}
+	if opts.Storage != nil {
+		r.Handle("/storage/*", opts.Storage)
+	}
 
+	r.Route("/api", func(r chi.Router) {
 		r.Route("/admin", func(r chi.Router) {
-			admin.RegisterRoutes(r, admin.RouteOptions{
-				Users:      opts.Users,
-				Tokens:     opts.Tokens,
-				AuthCookie: opts.AuthCookie,
-				Handlers:   opts.Admin,
+			if opts.Storage != nil {
+				r.Handle("/storage/*", http.StripPrefix("/api/admin", opts.Storage))
+			}
+
+			r.Group(func(r chi.Router) {
+				if opts.APIRateLimit > 0 {
+					r.Use(httprate.LimitByIP(opts.APIRateLimit, time.Minute))
+				}
+
+				admin.RegisterRoutes(r, admin.RouteOptions{
+					Users:      opts.Users,
+					Tokens:     opts.Tokens,
+					AuthCookie: opts.AuthCookie,
+					Handlers:   opts.Admin,
+				})
 			})
 		})
 	})

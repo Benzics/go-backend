@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -21,7 +22,9 @@ import (
 	"github.com/munchdash/go-backend/internal/database"
 	"github.com/munchdash/go-backend/internal/http/admin"
 	"github.com/munchdash/go-backend/internal/http/router"
+	"github.com/munchdash/go-backend/internal/kitchen"
 	"github.com/munchdash/go-backend/internal/rider"
+	"github.com/munchdash/go-backend/internal/storage"
 	"github.com/munchdash/go-backend/internal/user"
 )
 
@@ -58,14 +61,19 @@ func newTestApp(t *testing.T) *testApp {
 	}
 	t.Cleanup(pool.Close)
 
-	if _, err := pool.Exec(ctx, `TRUNCATE users, personal_access_tokens RESTART IDENTITY CASCADE`); err != nil {
+	if _, err := pool.Exec(ctx, `TRUNCATE users, personal_access_tokens, audits RESTART IDENTITY CASCADE`); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
 
 	users := user.NewRepository(pool)
 	customers := customer.NewRepository(pool)
 	riders := rider.NewRepository(pool)
+	kitchens := kitchen.NewRepository(pool)
 	tokens := auth.NewTokenService(pool, time.Hour)
+	localStorage, err := storage.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	cookie := auth.CookieConfig{Name: cookieName, Secure: true, SameSite: http.SameSiteLaxMode, MaxAge: time.Hour}
 
 	authHandler, err := admin.NewAuthHandler(admin.AuthHandlerOptions{
@@ -102,6 +110,15 @@ func newTestApp(t *testing.T) *testApp {
 		t.Fatal(err)
 	}
 
+	kitchenHandler, err := admin.NewKitchenHandler(admin.KitchenHandlerOptions{
+		Kitchens:    kitchens,
+		Images:      localStorage,
+		CurrentUser: auth.UserFromContext,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	handler, err := router.New(router.Options{
 		DB:     pool,
 		Users:  users,
@@ -111,7 +128,9 @@ func newTestApp(t *testing.T) *testApp {
 			Users:     userHandler,
 			Customers: customerHandler,
 			Riders:    riderHandler,
+			Kitchens:  kitchenHandler,
 		},
+		Storage:            localStorage.HTTPHandler(),
 		AuthCookie:         cookie,
 		CORSAllowedOrigins: []string{frontendOrigin},
 		RequestTimeout:     10 * time.Second,
@@ -605,6 +624,18 @@ func TestAdminUsersRoutesMatchWithoutTrailingSlash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	localStorage, err := storage.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	kitchenHandler, err := admin.NewKitchenHandler(admin.KitchenHandlerOptions{
+		Kitchens:    kitchen.NewRepository(nil),
+		Images:      localStorage,
+		CurrentUser: auth.UserFromContext,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	h, err := router.New(router.Options{
 		Admin: admin.Handlers{
@@ -612,7 +643,9 @@ func TestAdminUsersRoutesMatchWithoutTrailingSlash(t *testing.T) {
 			Users:     userHandler,
 			Customers: customerHandler,
 			Riders:    riderHandler,
+			Kitchens:  kitchenHandler,
 		},
+		Storage:            localStorage.HTTPHandler(),
 		AuthCookie:         auth.CookieConfig{Name: cookieName},
 		CORSAllowedOrigins: []string{frontendOrigin},
 		RequestTimeout:     5 * time.Second,
@@ -648,6 +681,21 @@ func TestAdminUsersRoutesMatchWithoutTrailingSlash(t *testing.T) {
 		{http.MethodPost, "/api/admin/riders/1/activate"},
 		{http.MethodPost, "/api/admin/riders/1/deactivate"},
 		{http.MethodPut, "/api/admin/riders/1/delivery-status"},
+		{http.MethodGet, "/api/admin/kitchens?page=1&per_page=10"},
+		{http.MethodGet, "/api/admin/kitchens/?page=1&per_page=10"},
+		{http.MethodPost, "/api/admin/kitchens/add"},
+		{http.MethodGet, "/api/admin/kitchens/mama-put"},
+		{http.MethodPut, "/api/admin/kitchens/mama-put"},
+		{http.MethodDelete, "/api/admin/kitchens/mama-put"},
+		{http.MethodGet, "/api/admin/kitchens/mama-put/menus"},
+		{http.MethodPost, "/api/admin/kitchens/mama-put/menus"},
+		{http.MethodGet, "/api/admin/kitchens/mama-put/menus/lunch"},
+		{http.MethodPut, "/api/admin/kitchens/mama-put/menus/lunch"},
+		{http.MethodDelete, "/api/admin/kitchens/mama-put/menus/lunch"},
+		{http.MethodGet, "/api/admin/kitchens/mama-put/menus/lunch/products?page=1"},
+		{http.MethodPost, "/api/admin/products"},
+		{http.MethodPut, "/api/admin/kitchens/mama-put/products/jollof-rice"},
+		{http.MethodDelete, "/api/admin/kitchens/mama-put/products/jollof-rice"},
 	}
 
 	for _, tt := range tests {
@@ -669,6 +717,36 @@ func TestAdminUsersRoutesMatchWithoutTrailingSlash(t *testing.T) {
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusNotFound {
 			t.Fatalf("status = %d, want 404, body = %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("serves uploaded storage files at both /storage/* and /api/admin/storage/*", func(t *testing.T) {
+		validPNG := []byte{
+			0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+			0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+			0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+			0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+			0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41,
+			0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+			0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+			0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+			0x42, 0x60, 0x82,
+		}
+		relPath, err := localStorage.SaveImage(context.Background(), "products", bytes.NewReader(validPNG), 1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for _, target := range []string{"/" + relPath, "/api/admin/" + relPath} {
+			req := httptest.NewRequest(http.MethodGet, target, nil)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s status = %d, want 200", target, rec.Code)
+			}
+			if !bytes.Equal(rec.Body.Bytes(), validPNG) {
+				t.Fatalf("GET %s body mismatch", target)
+			}
 		}
 	})
 }
@@ -1237,5 +1315,289 @@ func TestAdminRidersEndpoints(t *testing.T) {
 			t.Fatalf("unexpected second order: %v", second)
 		}
 		_ = order2ID
+	})
+}
+
+func (a *testApp) doMultipart(method, path, cookie string, fields map[string][]string, files map[string][]byte) response {
+	a.t.Helper()
+
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	for key, vals := range fields {
+		for _, v := range vals {
+			if err := writer.WriteField(key, v); err != nil {
+				a.t.Fatal(err)
+			}
+		}
+	}
+	for field, content := range files {
+		part, err := writer.CreateFormFile(field, field+".png")
+		if err != nil {
+			a.t.Fatal(err)
+		}
+		if _, err := part.Write(content); err != nil {
+			a.t.Fatal(err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		a.t.Fatal(err)
+	}
+
+	req, err := http.NewRequest(method, a.server.URL+path, &buf)
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Origin", frontendOrigin)
+	req.Header.Set("Sec-Fetch-Site", "same-site")
+	if cookie != "" {
+		req.AddCookie(&http.Cookie{Name: cookieName, Value: cookie})
+	}
+
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	defer res.Body.Close()
+
+	rawBody, err := io.ReadAll(res.Body)
+	if err != nil {
+		a.t.Fatal(err)
+	}
+
+	var decoded map[string]any
+	_ = json.Unmarshal(rawBody, &decoded)
+	return response{Response: res, body: decoded, rawBody: rawBody}
+}
+
+func TestAdminKitchensMenusAndProductsEndpoints(t *testing.T) {
+	app := newTestApp(t)
+	adminUser := app.createUser("admin@munchdash.com", user.RoleAdmin, user.StatusActive)
+	ownerA := app.createUser("owner.a@munchdash.com", user.RoleKitchen, user.StatusActive)
+	ownerB := app.createUser("owner.b@munchdash.com", user.RoleKitchen, user.StatusActive)
+	customerUser := app.createUser("customer@munchdash.com", user.RoleCustomer, user.StatusActive)
+	session := app.login(adminUser.Email)
+
+	validPNG := []byte{
+		0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+		0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+		0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41,
+		0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+		0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+		0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+		0x42, 0x60, 0x82,
+	}
+
+	t.Run("requires admin auth across kitchen, menu, and product endpoints", func(t *testing.T) {
+		expectStatus(t, app.get("/api/admin/kitchens", ""), http.StatusUnauthorized)
+		expectStatus(t, app.post("/api/admin/kitchens/add", "", map[string]any{}), http.StatusUnauthorized)
+		expectStatus(t, app.post("/api/admin/products", "", map[string]any{}), http.StatusUnauthorized)
+
+		customerToken := app.bearerToken(customerUser)
+		expectStatus(t, app.do(request{method: http.MethodGet, path: "/api/admin/kitchens", bearer: customerToken}), http.StatusForbidden)
+	})
+
+	var (
+		kitchenAID  int64
+		kitchenASlg string
+		kitchenBSlg string
+		menuAID     int64
+		menuBID     int64
+		otherMenuID int64
+	)
+
+	t.Run("creates kitchens with unique slugs, lists, updates without changing slug, and records audits", func(t *testing.T) {
+		resA := app.post("/api/admin/kitchens/add", session, map[string]any{
+			"name":    "Jollof Hub",
+			"address": "14 Admiralty Way",
+			"user_id": ownerA.ID,
+			"city":    "Lagos",
+			"state":   "Lagos",
+		})
+		expectStatus(t, resA, http.StatusCreated)
+		kitchenAID = int64(resA.body["id"].(float64))
+		kitchenASlg = resA.body["slug"].(string)
+		if kitchenASlg != "jollof-hub" {
+			t.Fatalf("slug = %q, want jollof-hub", kitchenASlg)
+		}
+		if resA.body["user"].(map[string]any)["email"] != ownerA.Email {
+			t.Fatalf("expected owner loaded, got %v", resA.body["user"])
+		}
+
+		// Duplicate name produces a unique suffixed slug.
+		resB := app.post("/api/admin/kitchens/add", session, map[string]any{
+			"name":    "Jollof Hub",
+			"address": "22 Wuse II",
+			"user_id": ownerB.ID,
+			"city":    "Abuja",
+		})
+		expectStatus(t, resB, http.StatusCreated)
+		kitchenBSlg = resB.body["slug"].(string)
+		if kitchenBSlg != "jollof-hub-2" {
+			t.Fatalf("second slug = %q, want jollof-hub-2", kitchenBSlg)
+		}
+
+		// List with search and sort.
+		listRes := app.get("/api/admin/kitchens?search=Abuja&sort=name:asc&per_page=10", session)
+		expectStatus(t, listRes, http.StatusOK)
+		if listRes.body["total"] != float64(1) {
+			t.Fatalf("expected 1 Abuja kitchen, got %v", listRes.body["total"])
+		}
+
+		// Update kitchen name — slug must stay unchanged.
+		updRes := app.put("/api/admin/kitchens/"+kitchenASlg, session, map[string]any{
+			"name":      "Jollof Hub Express",
+			"is_active": false,
+		})
+		expectStatus(t, updRes, http.StatusOK)
+		if updRes.body["slug"] != kitchenASlg || updRes.body["name"] != "Jollof Hub Express" || updRes.body["is_active"] != false {
+			t.Fatalf("unexpected updated kitchen: %v", updRes.body)
+		}
+
+		// Show kitchen includes owner and created + updated audit rows with admin user.
+		showRes := app.get("/api/admin/kitchens/"+kitchenASlg, session)
+		expectStatus(t, showRes, http.StatusOK)
+		audits := showRes.body["audits"].([]any)
+		if len(audits) != 2 {
+			t.Fatalf("expected 2 audit records (created + updated), got %d: %v", len(audits), audits)
+		}
+		latestAudit := audits[0].(map[string]any)
+		if latestAudit["event"] != "updated" || latestAudit["user"].(map[string]any)["email"] != adminUser.Email {
+			t.Fatalf("unexpected latest audit: %v", latestAudit)
+		}
+		if latestAudit["new_values"].(map[string]any)["name"] != "Jollof Hub Express" {
+			t.Fatalf("unexpected audit new_values: %v", latestAudit["new_values"])
+		}
+	})
+
+	t.Run("manages menus scoped per kitchen", func(t *testing.T) {
+		m1 := app.post("/api/admin/kitchens/"+kitchenASlg+"/menus", session, map[string]any{"name": "Main Dishes"})
+		expectStatus(t, m1, http.StatusCreated)
+		menuAID = int64(m1.body["id"].(float64))
+		if m1.body["slug"] != "main-dishes" {
+			t.Fatalf("menu slug = %v, want main-dishes", m1.body["slug"])
+		}
+
+		m2 := app.post("/api/admin/kitchens/"+kitchenASlg+"/menus", session, map[string]any{"name": "Drinks", "is_active": true})
+		expectStatus(t, m2, http.StatusCreated)
+		menuBID = int64(m2.body["id"].(float64))
+
+		// Another kitchen can reuse the same menu slug.
+		otherM := app.post("/api/admin/kitchens/"+kitchenBSlg+"/menus", session, map[string]any{"name": "Main Dishes"})
+		expectStatus(t, otherM, http.StatusCreated)
+		otherMenuID = int64(otherM.body["id"].(float64))
+
+		listMenus := app.get("/api/admin/kitchens/"+kitchenASlg+"/menus", session)
+		expectStatus(t, listMenus, http.StatusOK)
+		var menus []map[string]any
+		if err := json.Unmarshal(listMenus.rawBody, &menus); err != nil {
+			t.Fatal(err)
+		}
+		if len(menus) != 2 {
+			t.Fatalf("expected 2 menus, got %d", len(menus))
+		}
+
+		// Show and update menu.
+		showMenu := app.get("/api/admin/kitchens/"+kitchenASlg+"/menus/main-dishes", session)
+		expectStatus(t, showMenu, http.StatusOK)
+		if showMenu.body["kitchen"].(map[string]any)["slug"] != kitchenASlg {
+			t.Fatalf("expected kitchen on show menu: %v", showMenu.body)
+		}
+
+		updMenu := app.put("/api/admin/kitchens/"+kitchenASlg+"/menus/main-dishes", session, map[string]any{
+			"name":      "Signature Mains",
+			"is_active": true,
+		})
+		expectStatus(t, updMenu, http.StatusOK)
+		if updMenu.body["slug"] != "main-dishes" || updMenu.body["name"] != "Signature Mains" {
+			t.Fatalf("unexpected updated menu: %v", updMenu.body)
+		}
+	})
+
+	t.Run("creates, updates, lists, serves images, and deletes products with menu syncing", func(t *testing.T) {
+		// Rejects attaching a menu from another kitchen.
+		badCrossKitchen := app.post("/api/admin/products", session, map[string]any{
+			"kitchen_id": kitchenAID,
+			"name":       "Party Jollof",
+			"price":      3500,
+			"menu_ids":   []int64{otherMenuID},
+		})
+		expectStatus(t, badCrossKitchen, http.StatusUnprocessableEntity)
+
+		// Create product via multipart form-data with image upload.
+		created := app.doMultipart(http.MethodPost, "/api/admin/products", session,
+			map[string][]string{
+				"kitchen_id":  {fmt.Sprintf("%d", kitchenAID)},
+				"name":        {"Party Jollof"},
+				"description": {"Smoky firewood jollof"},
+				"price":       {"3500.50"},
+				"menu_ids[]":  {fmt.Sprintf("%d", menuAID)},
+			},
+			map[string][]byte{
+				"image_1": validPNG,
+			},
+		)
+		expectStatus(t, created, http.StatusCreated)
+		productSlug := created.body["slug"].(string)
+		imgPath := created.body["image_1_url"].(string)
+		if !strings.HasPrefix(imgPath, "storage/products/") {
+			t.Fatalf("unexpected image_1_url: %q", imgPath)
+		}
+		if len(created.body["menus"].([]any)) != 1 {
+			t.Fatalf("expected 1 attached menu, got %v", created.body["menus"])
+		}
+
+		// Public /storage/* route serves the uploaded image without auth.
+		imgRes := app.get("/"+imgPath, "")
+		expectStatus(t, imgRes, http.StatusOK)
+		if !bytes.Equal(imgRes.rawBody, validPNG) {
+			t.Fatal("served image bytes did not match uploaded PNG")
+		}
+
+		// Menu products endpoint returns paginated products for that menu.
+		menuProds := app.get("/api/admin/kitchens/"+kitchenASlg+"/menus/main-dishes/products?page=1", session)
+		expectStatus(t, menuProds, http.StatusOK)
+		if menuProds.body["total"] != float64(1) || menuProds.body["per_page"] != float64(10) {
+			t.Fatalf("unexpected menu products page: %v", menuProds.body)
+		}
+
+		// Wrong kitchen cannot update or delete the product.
+		expectStatus(t, app.put("/api/admin/kitchens/"+kitchenBSlg+"/products/"+productSlug, session, map[string]any{"name": "Hack"}), http.StatusNotFound)
+		expectStatus(t, app.delete("/api/admin/kitchens/"+kitchenBSlg+"/products/"+productSlug, session), http.StatusNotFound)
+
+		// Partial update without menu_ids preserves existing menu link.
+		updPrice := app.put("/api/admin/kitchens/"+kitchenASlg+"/products/"+productSlug, session, map[string]any{
+			"price": 4000,
+		})
+		expectStatus(t, updPrice, http.StatusOK)
+		if updPrice.body["price"] != "4000.00" || len(updPrice.body["menus"].([]any)) != 1 {
+			t.Fatalf("expected price updated and menus preserved: %v", updPrice.body)
+		}
+
+		// Multipart update removes image_1 and re-syncs menu_ids to menuB.
+		updImgAndMenus := app.doMultipart(http.MethodPut, "/api/admin/kitchens/"+kitchenASlg+"/products/"+productSlug, session,
+			map[string][]string{
+				"remove_image_1": {"true"},
+				"menu_ids[]":     {fmt.Sprintf("%d", menuBID)},
+			},
+			nil,
+		)
+		expectStatus(t, updImgAndMenus, http.StatusOK)
+		if updImgAndMenus.body["image_1_url"] != nil {
+			t.Fatalf("expected image_1_url cleared, got %v", updImgAndMenus.body["image_1_url"])
+		}
+		syncedMenus := updImgAndMenus.body["menus"].([]any)
+		if len(syncedMenus) != 1 || int64(syncedMenus[0].(map[string]any)["id"].(float64)) != menuBID {
+			t.Fatalf("expected menus synced to [%d], got %v", menuBID, syncedMenus)
+		}
+
+		// Delete product, menu, and kitchen.
+		expectStatus(t, app.delete("/api/admin/kitchens/"+kitchenASlg+"/products/"+productSlug, session), http.StatusNoContent)
+		expectStatus(t, app.delete("/api/admin/kitchens/"+kitchenASlg+"/menus/main-dishes", session), http.StatusNoContent)
+		expectStatus(t, app.delete("/api/admin/kitchens/"+kitchenASlg, session), http.StatusNoContent)
+		expectStatus(t, app.get("/api/admin/kitchens/"+kitchenASlg, session), http.StatusNotFound)
 	})
 }

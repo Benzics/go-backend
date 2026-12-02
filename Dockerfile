@@ -15,6 +15,7 @@ FROM alpine:3.22
 RUN apk add --no-cache ca-certificates tzdata && adduser -D -u 10001 app
 WORKDIR /app
 COPY --from=build /out/ /app/
+RUN mkdir -p /app/storage/app/public && chown -R app:app /app/storage
 USER app
 EXPOSE 8080
 CMD ["/app/api"]
