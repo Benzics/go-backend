@@ -1,4 +1,4 @@
-package customer
+package admin
 
 import (
 	"bytes"
@@ -12,16 +12,13 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/go-chi/chi/v5"
-
+	"github.com/munchdash/go-backend/internal/customer"
 	"github.com/munchdash/go-backend/internal/http/api"
 	"github.com/munchdash/go-backend/internal/user"
 )
 
 const (
-	defaultPerPage       = 20
 	defaultOrdersPerPage = 15
-	maxPerPage           = 100
 
 	msgCustomerNotFound   = "Customer not found"
 	msgUserNotCustomer    = "User is not a customer"
@@ -34,41 +31,41 @@ const (
 	msgAddressDeleted     = "Address deleted successfully"
 )
 
-type Store interface {
-	List(ctx context.Context, params ListParams) ([]*user.User, int64, error)
+type CustomerStore interface {
+	List(ctx context.Context, params customer.ListParams) ([]*user.User, int64, error)
 	FindByID(ctx context.Context, id int64) (*user.User, error)
 	Activate(ctx context.Context, id int64) (*user.User, error)
 	Deactivate(ctx context.Context, id int64) (*user.User, error)
-	ListOrders(ctx context.Context, customerID int64, params OrderListParams) ([]*Order, int64, error)
-	ListAddresses(ctx context.Context, customerID int64) ([]*Address, error)
-	CreateAddress(ctx context.Context, customerID int64, params CreateAddressParams) (*Address, error)
-	UpdateAddress(ctx context.Context, customerID, addressID int64, params UpdateAddressParams) (*Address, error)
+	ListOrders(ctx context.Context, customerID int64, params customer.OrderListParams) ([]*customer.Order, int64, error)
+	ListAddresses(ctx context.Context, customerID int64) ([]*customer.Address, error)
+	CreateAddress(ctx context.Context, customerID int64, params customer.CreateAddressParams) (*customer.Address, error)
+	UpdateAddress(ctx context.Context, customerID, addressID int64, params customer.UpdateAddressParams) (*customer.Address, error)
 	DeleteAddress(ctx context.Context, customerID, addressID int64) error
 }
 
-type HandlerOptions struct {
-	Customers Store
+type CustomerHandlerOptions struct {
+	Customers CustomerStore
 }
 
-type Handler struct {
-	customers Store
+type CustomerHandler struct {
+	customers CustomerStore
 }
 
-func NewHandler(opts HandlerOptions) (*Handler, error) {
+func NewCustomerHandler(opts CustomerHandlerOptions) (*CustomerHandler, error) {
 	if opts.Customers == nil {
-		return nil, errors.New("customer handler: Customers store is required")
+		return nil, errors.New("admin customer handler: Customers store is required")
 	}
 
-	return &Handler{customers: opts.Customers}, nil
+	return &CustomerHandler{customers: opts.Customers}, nil
 }
 
-// AdminList handles GET /api/admin/customers.
-func (h *Handler) AdminList(w http.ResponseWriter, r *http.Request) {
+// List handles GET /api/admin/customers.
+func (h *CustomerHandler) List(w http.ResponseWriter, r *http.Request) {
 	page, perPage := api.ParsePagination(r, defaultPerPage, maxPerPage)
 	search := strings.TrimSpace(r.URL.Query().Get("search"))
 	sortField, sortDir := parseSort(r.URL.Query().Get("sort"))
 
-	customers, total, err := h.customers.List(r.Context(), ListParams{
+	customers, total, err := h.customers.List(r.Context(), customer.ListParams{
 		Search:        search,
 		SortField:     sortField,
 		SortDirection: sortDir,
@@ -83,8 +80,8 @@ func (h *Handler) AdminList(w http.ResponseWriter, r *http.Request) {
 	api.JSON(w, http.StatusOK, api.NewPage(r, customers, total, page, perPage))
 }
 
-// AdminView handles GET /api/admin/customers/{id}.
-func (h *Handler) AdminView(w http.ResponseWriter, r *http.Request) {
+// View handles GET /api/admin/customers/{id}.
+func (h *CustomerHandler) View(w http.ResponseWriter, r *http.Request) {
 	id, ok := parseURLID(r, "id")
 	if !ok {
 		writeFailure(w, http.StatusNotFound, msgCustomerNotFound)
@@ -93,15 +90,15 @@ func (h *Handler) AdminView(w http.ResponseWriter, r *http.Request) {
 
 	c, err := h.customers.FindByID(r.Context(), id)
 	if err != nil {
-		writeDomainError(w, r, err)
+		writeCustomerDomainError(w, r, err)
 		return
 	}
 
 	writeSuccess(w, http.StatusOK, c, msgCustomerRetrieved)
 }
 
-// AdminOrders handles GET /api/admin/customers/{id}/orders.
-func (h *Handler) AdminOrders(w http.ResponseWriter, r *http.Request) {
+// Orders handles GET /api/admin/customers/{id}/orders.
+func (h *CustomerHandler) Orders(w http.ResponseWriter, r *http.Request) {
 	id, ok := parseURLID(r, "id")
 	if !ok {
 		writeFailure(w, http.StatusNotFound, msgCustomerNotFound)
@@ -111,22 +108,22 @@ func (h *Handler) AdminOrders(w http.ResponseWriter, r *http.Request) {
 	page, perPage := api.ParsePagination(r, defaultOrdersPerPage, maxPerPage)
 	sortField, sortDir := parseOrderSort(r.URL.Query().Get("sort"))
 
-	orders, total, err := h.customers.ListOrders(r.Context(), id, OrderListParams{
+	orders, total, err := h.customers.ListOrders(r.Context(), id, customer.OrderListParams{
 		SortField:     sortField,
 		SortDirection: sortDir,
 		Page:          page,
 		PerPage:       perPage,
 	})
 	if err != nil {
-		writeDomainError(w, r, err)
+		writeCustomerDomainError(w, r, err)
 		return
 	}
 
 	api.JSON(w, http.StatusOK, api.NewPage(r, orders, total, page, perPage))
 }
 
-// AdminAddresses handles GET /api/admin/customers/{id}/addresses.
-func (h *Handler) AdminAddresses(w http.ResponseWriter, r *http.Request) {
+// Addresses handles GET /api/admin/customers/{id}/addresses.
+func (h *CustomerHandler) Addresses(w http.ResponseWriter, r *http.Request) {
 	id, ok := parseURLID(r, "id")
 	if !ok {
 		writeFailure(w, http.StatusNotFound, msgCustomerNotFound)
@@ -135,11 +132,11 @@ func (h *Handler) AdminAddresses(w http.ResponseWriter, r *http.Request) {
 
 	addresses, err := h.customers.ListAddresses(r.Context(), id)
 	if err != nil {
-		writeDomainError(w, r, err)
+		writeCustomerDomainError(w, r, err)
 		return
 	}
 	if addresses == nil {
-		addresses = []*Address{}
+		addresses = []*customer.Address{}
 	}
 
 	api.JSON(w, http.StatusOK, map[string]any{
@@ -148,8 +145,8 @@ func (h *Handler) AdminAddresses(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// AdminStoreAddress handles POST /api/admin/customers/{id}/addresses.
-func (h *Handler) AdminStoreAddress(w http.ResponseWriter, r *http.Request) {
+// StoreAddress handles POST /api/admin/customers/{id}/addresses.
+func (h *CustomerHandler) StoreAddress(w http.ResponseWriter, r *http.Request) {
 	id, ok := parseURLID(r, "id")
 	if !ok {
 		writeFailure(w, http.StatusNotFound, msgCustomerNotFound)
@@ -170,15 +167,15 @@ func (h *Handler) AdminStoreAddress(w http.ResponseWriter, r *http.Request) {
 
 	address, err := h.customers.CreateAddress(r.Context(), id, params)
 	if err != nil {
-		writeDomainError(w, r, err)
+		writeCustomerDomainError(w, r, err)
 		return
 	}
 
 	writeSuccess(w, http.StatusCreated, address, msgAddressCreated)
 }
 
-// AdminUpdateAddress handles PUT /api/admin/customers/{id}/addresses/{addressId}.
-func (h *Handler) AdminUpdateAddress(w http.ResponseWriter, r *http.Request) {
+// UpdateAddress handles PUT /api/admin/customers/{id}/addresses/{addressId}.
+func (h *CustomerHandler) UpdateAddress(w http.ResponseWriter, r *http.Request) {
 	customerID, ok := parseURLID(r, "id")
 	if !ok {
 		writeFailure(w, http.StatusNotFound, msgCustomerNotFound)
@@ -204,15 +201,15 @@ func (h *Handler) AdminUpdateAddress(w http.ResponseWriter, r *http.Request) {
 
 	address, err := h.customers.UpdateAddress(r.Context(), customerID, addressID, params)
 	if err != nil {
-		writeDomainError(w, r, err)
+		writeCustomerDomainError(w, r, err)
 		return
 	}
 
 	writeSuccess(w, http.StatusOK, address, msgAddressUpdated)
 }
 
-// AdminDestroyAddress handles DELETE /api/admin/customers/{id}/addresses/{addressId}.
-func (h *Handler) AdminDestroyAddress(w http.ResponseWriter, r *http.Request) {
+// DestroyAddress handles DELETE /api/admin/customers/{id}/addresses/{addressId}.
+func (h *CustomerHandler) DestroyAddress(w http.ResponseWriter, r *http.Request) {
 	customerID, ok := parseURLID(r, "id")
 	if !ok {
 		writeFailure(w, http.StatusNotFound, msgCustomerNotFound)
@@ -225,7 +222,7 @@ func (h *Handler) AdminDestroyAddress(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.customers.DeleteAddress(r.Context(), customerID, addressID); err != nil {
-		writeDomainError(w, r, err)
+		writeCustomerDomainError(w, r, err)
 		return
 	}
 
@@ -235,8 +232,8 @@ func (h *Handler) AdminDestroyAddress(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// AdminActivate handles POST /api/admin/customers/{id}/activate.
-func (h *Handler) AdminActivate(w http.ResponseWriter, r *http.Request) {
+// Activate handles POST /api/admin/customers/{id}/activate.
+func (h *CustomerHandler) Activate(w http.ResponseWriter, r *http.Request) {
 	id, ok := parseURLID(r, "id")
 	if !ok {
 		writeFailure(w, http.StatusNotFound, msgCustomerNotFound)
@@ -245,15 +242,15 @@ func (h *Handler) AdminActivate(w http.ResponseWriter, r *http.Request) {
 
 	c, err := h.customers.Activate(r.Context(), id)
 	if err != nil {
-		writeDomainError(w, r, err)
+		writeCustomerDomainError(w, r, err)
 		return
 	}
 
 	writeSuccess(w, http.StatusOK, c, msgCustomerActivated)
 }
 
-// AdminDeactivate handles POST /api/admin/customers/{id}/deactivate.
-func (h *Handler) AdminDeactivate(w http.ResponseWriter, r *http.Request) {
+// Deactivate handles POST /api/admin/customers/{id}/deactivate.
+func (h *CustomerHandler) Deactivate(w http.ResponseWriter, r *http.Request) {
 	id, ok := parseURLID(r, "id")
 	if !ok {
 		writeFailure(w, http.StatusNotFound, msgCustomerNotFound)
@@ -262,7 +259,7 @@ func (h *Handler) AdminDeactivate(w http.ResponseWriter, r *http.Request) {
 
 	c, err := h.customers.Deactivate(r.Context(), id)
 	if err != nil {
-		writeDomainError(w, r, err)
+		writeCustomerDomainError(w, r, err)
 		return
 	}
 
@@ -284,35 +281,17 @@ func writeFailure(w http.ResponseWriter, status int, message string) {
 	})
 }
 
-func writeDomainError(w http.ResponseWriter, r *http.Request, err error) {
+func writeCustomerDomainError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
-	case errors.Is(err, ErrNotFound):
+	case errors.Is(err, customer.ErrNotFound):
 		writeFailure(w, http.StatusNotFound, msgCustomerNotFound)
-	case errors.Is(err, ErrNotCustomer):
+	case errors.Is(err, customer.ErrNotCustomer):
 		writeFailure(w, http.StatusNotFound, msgUserNotCustomer)
-	case errors.Is(err, ErrAddressNotFound):
+	case errors.Is(err, customer.ErrAddressNotFound):
 		writeFailure(w, http.StatusNotFound, msgAddressNotFound)
 	default:
 		api.Error(w, r, err)
 	}
-}
-
-func parseURLID(r *http.Request, param string) (int64, bool) {
-	id, err := strconv.ParseInt(chi.URLParam(r, param), 10, 64)
-	if err != nil || id <= 0 {
-		return 0, false
-	}
-
-	return id, true
-}
-
-func parseSort(raw string) (field, direction string) {
-	field, direction, ok := strings.Cut(raw, ":")
-	if !ok {
-		return "", ""
-	}
-
-	return strings.TrimSpace(field), strings.TrimSpace(direction)
 }
 
 func parseOrderSort(raw string) (field, direction string) {
@@ -343,7 +322,7 @@ type addressRequest struct {
 	IsDefault    optionalBool       `json:"is_default"`
 }
 
-func (req *addressRequest) toCreateParams() (CreateAddressParams, api.ValidationErrors) {
+func (req *addressRequest) toCreateParams() (customer.CreateAddressParams, api.ValidationErrors) {
 	errs := api.ValidationErrors{}
 
 	label := validateNullableString(errs, "label", req.Label, 100)
@@ -357,7 +336,7 @@ func (req *addressRequest) toCreateParams() (CreateAddressParams, api.Validation
 	longitude := validateCoordinate(errs, "longitude", req.Longitude, -180, 180)
 	isDefault := validateOptionalBool(errs, "is_default", req.IsDefault)
 
-	return CreateAddressParams{
+	return customer.CreateAddressParams{
 		Label:        label.Value,
 		ContactName:  contactName.Value,
 		ContactPhone: contactPhone.Value,
@@ -371,10 +350,10 @@ func (req *addressRequest) toCreateParams() (CreateAddressParams, api.Validation
 	}, errs
 }
 
-func (req *addressRequest) toUpdateParams() (UpdateAddressParams, api.ValidationErrors) {
+func (req *addressRequest) toUpdateParams() (customer.UpdateAddressParams, api.ValidationErrors) {
 	errs := api.ValidationErrors{}
 
-	params := UpdateAddressParams{
+	params := customer.UpdateAddressParams{
 		Label:        validateNullableString(errs, "label", req.Label, 100),
 		ContactName:  validateNullableString(errs, "contact_name", req.ContactName, 255),
 		ContactPhone: validateNullableString(errs, "contact_phone", req.ContactPhone, 20),
@@ -422,47 +401,47 @@ func validateRequiredString(errs api.ValidationErrors, field string, opt optiona
 	return trimmed
 }
 
-func validateNullableString(errs api.ValidationErrors, field string, opt optionalString, maxLen int) NullableField[string] {
+func validateNullableString(errs api.ValidationErrors, field string, opt optionalString, maxLen int) customer.NullableField[string] {
 	if !opt.set {
-		return NullableField[string]{}
+		return customer.NullableField[string]{}
 	}
 	attr := strings.ReplaceAll(field, "_", " ")
 	if opt.null {
-		return NullableField[string]{Set: true, Value: nil}
+		return customer.NullableField[string]{Set: true, Value: nil}
 	}
 	if opt.invalid {
 		errs.Add(field, fmt.Sprintf("The %s field must be a string.", attr))
-		return NullableField[string]{Set: true}
+		return customer.NullableField[string]{Set: true}
 	}
 	trimmed := strings.TrimSpace(opt.value)
 	if trimmed == "" {
-		return NullableField[string]{Set: true, Value: nil}
+		return customer.NullableField[string]{Set: true, Value: nil}
 	}
 	if utf8.RuneCountInString(trimmed) > maxLen {
 		errs.Add(field, fmt.Sprintf("The %s field must not be greater than %d characters.", attr, maxLen))
-		return NullableField[string]{Set: true}
+		return customer.NullableField[string]{Set: true}
 	}
-	return NullableField[string]{Set: true, Value: &trimmed}
+	return customer.NullableField[string]{Set: true, Value: &trimmed}
 }
 
-func validateCoordinate(errs api.ValidationErrors, field string, opt optionalCoordinate, minVal, maxVal float64) NullableField[string] {
+func validateCoordinate(errs api.ValidationErrors, field string, opt optionalCoordinate, minVal, maxVal float64) customer.NullableField[string] {
 	if !opt.set {
-		return NullableField[string]{}
+		return customer.NullableField[string]{}
 	}
 	if opt.null {
-		return NullableField[string]{Set: true, Value: nil}
+		return customer.NullableField[string]{Set: true, Value: nil}
 	}
 	attr := strings.ReplaceAll(field, "_", " ")
 	if opt.invalid || math.IsNaN(opt.value) || math.IsInf(opt.value, 0) {
 		errs.Add(field, fmt.Sprintf("The %s field must be a number.", attr))
-		return NullableField[string]{Set: true}
+		return customer.NullableField[string]{Set: true}
 	}
 	if opt.value < minVal || opt.value > maxVal {
 		errs.Add(field, fmt.Sprintf("The %s field must be between %.0f and %.0f.", attr, minVal, maxVal))
-		return NullableField[string]{Set: true}
+		return customer.NullableField[string]{Set: true}
 	}
 	formatted := strconv.FormatFloat(opt.value, 'f', 8, 64)
-	return NullableField[string]{Set: true, Value: &formatted}
+	return customer.NullableField[string]{Set: true, Value: &formatted}
 }
 
 func validateOptionalBool(errs api.ValidationErrors, field string, opt optionalBool) *bool {

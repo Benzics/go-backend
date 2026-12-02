@@ -1,4 +1,4 @@
-package user_test
+package admin_test
 
 import (
 	"bytes"
@@ -12,10 +12,11 @@ import (
 	"github.com/go-chi/chi/v5"
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/munchdash/go-backend/internal/http/admin"
 	"github.com/munchdash/go-backend/internal/user"
 )
 
-type fakeStore struct {
+type fakeUserStore struct {
 	listFn   func(ctx context.Context, params user.ListParams) ([]*user.User, int64, error)
 	createFn func(ctx context.Context, params user.CreateParams) (*user.User, error)
 	updateFn func(ctx context.Context, id int64, params user.UpdateParams) (*user.User, error)
@@ -23,30 +24,30 @@ type fakeStore struct {
 	searchFn func(ctx context.Context, query string, limit int) ([]user.SearchResult, error)
 }
 
-func (f *fakeStore) List(ctx context.Context, params user.ListParams) ([]*user.User, int64, error) {
+func (f *fakeUserStore) List(ctx context.Context, params user.ListParams) ([]*user.User, int64, error) {
 	return f.listFn(ctx, params)
 }
 
-func (f *fakeStore) Create(ctx context.Context, params user.CreateParams) (*user.User, error) {
+func (f *fakeUserStore) Create(ctx context.Context, params user.CreateParams) (*user.User, error) {
 	return f.createFn(ctx, params)
 }
 
-func (f *fakeStore) Update(ctx context.Context, id int64, params user.UpdateParams) (*user.User, error) {
+func (f *fakeUserStore) Update(ctx context.Context, id int64, params user.UpdateParams) (*user.User, error) {
 	return f.updateFn(ctx, id, params)
 }
 
-func (f *fakeStore) Delete(ctx context.Context, id int64) error {
+func (f *fakeUserStore) Delete(ctx context.Context, id int64) error {
 	return f.deleteFn(ctx, id)
 }
 
-func (f *fakeStore) Search(ctx context.Context, query string, limit int) ([]user.SearchResult, error) {
+func (f *fakeUserStore) Search(ctx context.Context, query string, limit int) ([]user.SearchResult, error) {
 	return f.searchFn(ctx, query, limit)
 }
 
-func newTestRouter(t *testing.T, store *fakeStore, actor *user.User) http.Handler {
+func newUserTestRouter(t *testing.T, store *fakeUserStore, actor *user.User) http.Handler {
 	t.Helper()
 
-	h, err := user.NewHandler(user.HandlerOptions{
+	h, err := admin.NewUserHandler(admin.UserHandlerOptions{
 		Users: store,
 		CurrentUser: func(_ context.Context) (*user.User, bool) {
 			if actor == nil {
@@ -74,11 +75,11 @@ func newTestRouter(t *testing.T, store *fakeStore, actor *user.User) http.Handle
 				r.Group(func(r chi.Router) {
 					r.Use(passthrough)
 					r.Route("/users", func(r chi.Router) {
-						r.Get("/", h.AdminList)
-						r.Post("/add", h.AdminStore)
-						r.Get("/search", h.AdminSearch)
-						r.Put("/{id}", h.AdminUpdate)
-						r.Delete("/{id}", h.AdminDestroy)
+						r.Get("/", h.List)
+						r.Post("/add", h.Store)
+						r.Get("/search", h.Search)
+						r.Put("/{id}", h.Update)
+						r.Delete("/{id}", h.Destroy)
 					})
 				})
 			})
@@ -109,11 +110,11 @@ func doRequest(t *testing.T, h http.Handler, method, target string, body any) *h
 	return rec
 }
 
-func TestAdminList(t *testing.T) {
+func TestUserList(t *testing.T) {
 	now := time.Now().UTC()
 	var gotParams user.ListParams
 
-	store := &fakeStore{
+	store := &fakeUserStore{
 		listFn: func(_ context.Context, params user.ListParams) ([]*user.User, int64, error) {
 			gotParams = params
 			return []*user.User{
@@ -122,7 +123,7 @@ func TestAdminList(t *testing.T) {
 		},
 	}
 
-	r := newTestRouter(t, store, &user.User{ID: 1, Role: user.RoleAdmin})
+	r := newUserTestRouter(t, store, &user.User{ID: 1, Role: user.RoleAdmin})
 	rec := doRequest(t, r, http.MethodGet, "http://localhost:8080/api/admin/users?page=2&per_page=10&sort=name:asc&search=ada", nil)
 
 	if rec.Code != http.StatusOK {
@@ -141,17 +142,17 @@ func TestAdminList(t *testing.T) {
 	}
 }
 
-func TestAdminStore(t *testing.T) {
+func TestUserStore(t *testing.T) {
 	t.Run("creates a user and returns 201 bare user JSON", func(t *testing.T) {
 		var gotParams user.CreateParams
-		store := &fakeStore{
+		store := &fakeUserStore{
 			createFn: func(_ context.Context, params user.CreateParams) (*user.User, error) {
 				gotParams = params
 				return &user.User{ID: 42, Name: params.Name, Email: params.Email, Role: params.Role, Status: user.StatusActive}, nil
 			},
 		}
 
-		r := newTestRouter(t, store, &user.User{ID: 1, Role: user.RoleAdmin})
+		r := newUserTestRouter(t, store, &user.User{ID: 1, Role: user.RoleAdmin})
 		rec := doRequest(t, r, http.MethodPost, "/api/admin/users/add", map[string]any{
 			"name":     "  Jane Doe  ",
 			"email":    "Jane@MunchDash.com",
@@ -182,12 +183,12 @@ func TestAdminStore(t *testing.T) {
 	})
 
 	t.Run("rejects duplicate email with 422", func(t *testing.T) {
-		store := &fakeStore{
+		store := &fakeUserStore{
 			createFn: func(_ context.Context, _ user.CreateParams) (*user.User, error) {
 				return nil, user.ErrEmailTaken
 			},
 		}
-		r := newTestRouter(t, store, &user.User{ID: 1, Role: user.RoleAdmin})
+		r := newUserTestRouter(t, store, &user.User{ID: 1, Role: user.RoleAdmin})
 		rec := doRequest(t, r, http.MethodPost, "/api/admin/users/add", map[string]any{
 			"name":     "Jane",
 			"email":    "jane@munchdash.com",
@@ -201,7 +202,7 @@ func TestAdminStore(t *testing.T) {
 	})
 
 	t.Run("validates required fields and role enum", func(t *testing.T) {
-		r := newTestRouter(t, &fakeStore{}, &user.User{ID: 1, Role: user.RoleAdmin})
+		r := newUserTestRouter(t, &fakeUserStore{}, &user.User{ID: 1, Role: user.RoleAdmin})
 		rec := doRequest(t, r, http.MethodPost, "/api/admin/users/add", map[string]any{
 			"name":     "",
 			"email":    "not-an-email",
@@ -215,11 +216,11 @@ func TestAdminStore(t *testing.T) {
 	})
 }
 
-func TestAdminUpdate(t *testing.T) {
+func TestUserUpdate(t *testing.T) {
 	t.Run("ignores empty password and updates partial fields", func(t *testing.T) {
 		var gotID int64
 		var gotParams user.UpdateParams
-		store := &fakeStore{
+		store := &fakeUserStore{
 			updateFn: func(_ context.Context, id int64, params user.UpdateParams) (*user.User, error) {
 				gotID = id
 				gotParams = params
@@ -227,7 +228,7 @@ func TestAdminUpdate(t *testing.T) {
 			},
 		}
 
-		r := newTestRouter(t, store, &user.User{ID: 1, Role: user.RoleAdmin})
+		r := newUserTestRouter(t, store, &user.User{ID: 1, Role: user.RoleAdmin})
 		rec := doRequest(t, r, http.MethodPut, "/api/admin/users/7", map[string]any{
 			"name":     "Updated Name",
 			"password": "",
@@ -243,7 +244,7 @@ func TestAdminUpdate(t *testing.T) {
 	})
 
 	t.Run("rejects blank name, empty email, short password, and invalid role together", func(t *testing.T) {
-		r := newTestRouter(t, &fakeStore{}, &user.User{ID: 1, Role: user.RoleAdmin})
+		r := newUserTestRouter(t, &fakeUserStore{}, &user.User{ID: 1, Role: user.RoleAdmin})
 		rec := doRequest(t, r, http.MethodPut, "/api/admin/users/7", map[string]any{
 			"name":     "   ",
 			"email":    "",
@@ -269,14 +270,14 @@ func TestAdminUpdate(t *testing.T) {
 
 	t.Run("hashes non-empty password on update", func(t *testing.T) {
 		var gotHash *string
-		store := &fakeStore{
+		store := &fakeUserStore{
 			updateFn: func(_ context.Context, id int64, params user.UpdateParams) (*user.User, error) {
 				gotHash = params.PasswordHash
 				return &user.User{ID: id, Name: "Ada", Email: "ada@munchdash.com", Role: user.RoleAdmin, Status: user.StatusActive}, nil
 			},
 		}
 
-		r := newTestRouter(t, store, &user.User{ID: 1, Role: user.RoleAdmin})
+		r := newUserTestRouter(t, store, &user.User{ID: 1, Role: user.RoleAdmin})
 		rec := doRequest(t, r, http.MethodPut, "/api/admin/users/7", map[string]any{
 			"password": "newsecret123",
 		})
@@ -290,12 +291,12 @@ func TestAdminUpdate(t *testing.T) {
 	})
 
 	t.Run("returns 404 on invalid or missing user id", func(t *testing.T) {
-		store := &fakeStore{
+		store := &fakeUserStore{
 			updateFn: func(_ context.Context, _ int64, _ user.UpdateParams) (*user.User, error) {
 				return nil, user.ErrNotFound
 			},
 		}
-		r := newTestRouter(t, store, &user.User{ID: 1, Role: user.RoleAdmin})
+		r := newUserTestRouter(t, store, &user.User{ID: 1, Role: user.RoleAdmin})
 
 		if rec := doRequest(t, r, http.MethodPut, "/api/admin/users/abc", map[string]any{"name": "X"}); rec.Code != http.StatusNotFound {
 			t.Fatalf("invalid id status = %d, want 404", rec.Code)
@@ -306,16 +307,16 @@ func TestAdminUpdate(t *testing.T) {
 	})
 }
 
-func TestAdminDestroy(t *testing.T) {
+func TestUserDestroy(t *testing.T) {
 	t.Run("forbids deleting own account", func(t *testing.T) {
 		deleted := false
-		store := &fakeStore{
+		store := &fakeUserStore{
 			deleteFn: func(_ context.Context, _ int64) error {
 				deleted = true
 				return nil
 			},
 		}
-		r := newTestRouter(t, store, &user.User{ID: 1, Role: user.RoleAdmin})
+		r := newUserTestRouter(t, store, &user.User{ID: 1, Role: user.RoleAdmin})
 		rec := doRequest(t, r, http.MethodDelete, "/api/admin/users/1", nil)
 
 		if rec.Code != http.StatusForbidden {
@@ -336,13 +337,13 @@ func TestAdminDestroy(t *testing.T) {
 
 	t.Run("deletes another user and returns 204", func(t *testing.T) {
 		var deletedID int64
-		store := &fakeStore{
+		store := &fakeUserStore{
 			deleteFn: func(_ context.Context, id int64) error {
 				deletedID = id
 				return nil
 			},
 		}
-		r := newTestRouter(t, store, &user.User{ID: 1, Role: user.RoleAdmin})
+		r := newUserTestRouter(t, store, &user.User{ID: 1, Role: user.RoleAdmin})
 		rec := doRequest(t, r, http.MethodDelete, "/api/admin/users/2", nil)
 
 		if rec.Code != http.StatusNoContent {
@@ -354,16 +355,16 @@ func TestAdminDestroy(t *testing.T) {
 	})
 }
 
-func TestAdminSearch(t *testing.T) {
+func TestUserSearch(t *testing.T) {
 	t.Run("returns empty JSON array when q is missing without querying store", func(t *testing.T) {
 		called := false
-		store := &fakeStore{
+		store := &fakeUserStore{
 			searchFn: func(_ context.Context, _ string, _ int) ([]user.SearchResult, error) {
 				called = true
 				return nil, nil
 			},
 		}
-		r := newTestRouter(t, store, &user.User{ID: 1, Role: user.RoleAdmin})
+		r := newUserTestRouter(t, store, &user.User{ID: 1, Role: user.RoleAdmin})
 		rec := doRequest(t, r, http.MethodGet, "/api/admin/users/search", nil)
 
 		if rec.Code != http.StatusOK {
@@ -380,14 +381,14 @@ func TestAdminSearch(t *testing.T) {
 	t.Run("returns only id, name, and email", func(t *testing.T) {
 		var gotQuery string
 		var gotLimit int
-		store := &fakeStore{
+		store := &fakeUserStore{
 			searchFn: func(_ context.Context, query string, limit int) ([]user.SearchResult, error) {
 				gotQuery = query
 				gotLimit = limit
 				return []user.SearchResult{{ID: 5, Name: "Ada", Email: "ada@munchdash.com"}}, nil
 			},
 		}
-		r := newTestRouter(t, store, &user.User{ID: 1, Role: user.RoleAdmin})
+		r := newUserTestRouter(t, store, &user.User{ID: 1, Role: user.RoleAdmin})
 		rec := doRequest(t, r, http.MethodGet, "/api/admin/users/search?q=ada", nil)
 
 		if rec.Code != http.StatusOK {

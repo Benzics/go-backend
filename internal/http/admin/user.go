@@ -1,54 +1,50 @@
-package user
+package admin
 
 import (
 	"context"
 	"errors"
 	"net/http"
-	"strconv"
 	"strings"
 
-	"github.com/go-chi/chi/v5"
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/munchdash/go-backend/internal/http/api"
+	"github.com/munchdash/go-backend/internal/user"
 )
 
 const (
-	defaultPerPage = 20
-	maxPerPage     = 100
-	searchLimit    = 10
+	searchLimit = 10
 
-	msgEmailTaken       = "The email has already been taken."
 	msgUserNotFound     = "User not found."
 	msgCannotDeleteSelf = "You cannot delete your own account."
 )
 
-type Store interface {
-	List(ctx context.Context, params ListParams) ([]*User, int64, error)
-	Create(ctx context.Context, params CreateParams) (*User, error)
-	Update(ctx context.Context, id int64, params UpdateParams) (*User, error)
+type UserStore interface {
+	List(ctx context.Context, params user.ListParams) ([]*user.User, int64, error)
+	Create(ctx context.Context, params user.CreateParams) (*user.User, error)
+	Update(ctx context.Context, id int64, params user.UpdateParams) (*user.User, error)
 	Delete(ctx context.Context, id int64) error
-	Search(ctx context.Context, query string, limit int) ([]SearchResult, error)
+	Search(ctx context.Context, query string, limit int) ([]user.SearchResult, error)
 }
 
-type HandlerOptions struct {
-	Users       Store
-	CurrentUser func(context.Context) (*User, bool)
+type UserHandlerOptions struct {
+	Users       UserStore
+	CurrentUser func(context.Context) (*user.User, bool)
 	BcryptCost  int
 }
 
-type Handler struct {
-	users       Store
-	currentUser func(context.Context) (*User, bool)
+type UserHandler struct {
+	users       UserStore
+	currentUser func(context.Context) (*user.User, bool)
 	bcryptCost  int
 }
 
-func NewHandler(opts HandlerOptions) (*Handler, error) {
+func NewUserHandler(opts UserHandlerOptions) (*UserHandler, error) {
 	if opts.Users == nil {
-		return nil, errors.New("user handler: Users store is required")
+		return nil, errors.New("admin user handler: Users store is required")
 	}
 	if opts.CurrentUser == nil {
-		return nil, errors.New("user handler: CurrentUser resolver is required")
+		return nil, errors.New("admin user handler: CurrentUser resolver is required")
 	}
 
 	cost := opts.BcryptCost
@@ -56,20 +52,20 @@ func NewHandler(opts HandlerOptions) (*Handler, error) {
 		cost = bcrypt.DefaultCost
 	}
 
-	return &Handler{
+	return &UserHandler{
 		users:       opts.Users,
 		currentUser: opts.CurrentUser,
 		bcryptCost:  cost,
 	}, nil
 }
 
-// AdminList handles GET /api/admin/users.
-func (h *Handler) AdminList(w http.ResponseWriter, r *http.Request) {
+// List handles GET /api/admin/users.
+func (h *UserHandler) List(w http.ResponseWriter, r *http.Request) {
 	page, perPage := api.ParsePagination(r, defaultPerPage, maxPerPage)
 	search := strings.TrimSpace(r.URL.Query().Get("search"))
 	sortField, sortDir := parseSort(r.URL.Query().Get("sort"))
 
-	users, total, err := h.users.List(r.Context(), ListParams{
+	users, total, err := h.users.List(r.Context(), user.ListParams{
 		Search:        search,
 		SortField:     sortField,
 		SortDirection: sortDir,
@@ -85,16 +81,16 @@ func (h *Handler) AdminList(w http.ResponseWriter, r *http.Request) {
 }
 
 type storeUserRequest struct {
-	Name     string  `json:"name" validate:"required,max=255"`
-	Email    string  `json:"email" validate:"required,email,max=255"`
-	Phone    *string `json:"phone" validate:"omitempty,max=20"`
-	Password string  `json:"password" validate:"required,min=6,max=72"`
-	Role     Role    `json:"role" validate:"required,oneof=customer admin kitchen rider shareholder"`
-	Status   Status  `json:"status" validate:"omitempty,oneof=active inactive"`
+	Name     string      `json:"name" validate:"required,max=255"`
+	Email    string      `json:"email" validate:"required,email,max=255"`
+	Phone    *string     `json:"phone" validate:"omitempty,max=20"`
+	Password string      `json:"password" validate:"required,min=6,max=72"`
+	Role     user.Role   `json:"role" validate:"required,oneof=customer admin kitchen rider shareholder"`
+	Status   user.Status `json:"status" validate:"omitempty,oneof=active inactive"`
 }
 
-// AdminStore handles POST /api/admin/users/add.
-func (h *Handler) AdminStore(w http.ResponseWriter, r *http.Request) {
+// Store handles POST /api/admin/users/add.
+func (h *UserHandler) Store(w http.ResponseWriter, r *http.Request) {
 	var in storeUserRequest
 	errs, err := decodeAndCollectValidation(w, r, &in)
 	if err != nil {
@@ -125,7 +121,7 @@ func (h *Handler) AdminStore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	u, err := h.users.Create(r.Context(), CreateParams{
+	u, err := h.users.Create(r.Context(), user.CreateParams{
 		Name:         name,
 		Email:        normalizeEmail(in.Email),
 		Phone:        phone,
@@ -133,7 +129,7 @@ func (h *Handler) AdminStore(w http.ResponseWriter, r *http.Request) {
 		Role:         in.Role,
 		Status:       in.Status,
 	})
-	if errors.Is(err, ErrEmailTaken) {
+	if errors.Is(err, user.ErrEmailTaken) {
 		api.Error(w, r, api.ValidationErrors{"email": {msgEmailTaken}})
 		return
 	}
@@ -146,17 +142,17 @@ func (h *Handler) AdminStore(w http.ResponseWriter, r *http.Request) {
 }
 
 type updateUserRequest struct {
-	Name     *string `json:"name" validate:"omitnil,max=255"`
-	Email    *string `json:"email" validate:"omitnil,email,max=255"`
-	Phone    *string `json:"phone" validate:"omitempty,max=20"`
-	Password string  `json:"password" validate:"omitempty,min=6,max=72"`
-	Role     *Role   `json:"role" validate:"omitnil,oneof=customer admin kitchen rider shareholder"`
-	Status   *Status `json:"status" validate:"omitnil,oneof=active inactive"`
+	Name     *string      `json:"name" validate:"omitnil,max=255"`
+	Email    *string      `json:"email" validate:"omitnil,email,max=255"`
+	Phone    *string      `json:"phone" validate:"omitempty,max=20"`
+	Password string       `json:"password" validate:"omitempty,min=6,max=72"`
+	Role     *user.Role   `json:"role" validate:"omitnil,oneof=customer admin kitchen rider shareholder"`
+	Status   *user.Status `json:"status" validate:"omitnil,oneof=active inactive"`
 }
 
-// AdminUpdate handles PUT /api/admin/users/{id}.
-func (h *Handler) AdminUpdate(w http.ResponseWriter, r *http.Request) {
-	id, ok := parseID(r)
+// Update handles PUT /api/admin/users/{id}.
+func (h *UserHandler) Update(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseURLID(r, "id")
 	if !ok {
 		api.Message(w, http.StatusNotFound, msgUserNotFound)
 		return
@@ -169,7 +165,7 @@ func (h *Handler) AdminUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	params := UpdateParams{
+	params := user.UpdateParams{
 		Role:   in.Role,
 		Status: in.Status,
 	}
@@ -213,11 +209,11 @@ func (h *Handler) AdminUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	u, err := h.users.Update(r.Context(), id, params)
-	if errors.Is(err, ErrNotFound) {
+	if errors.Is(err, user.ErrNotFound) {
 		api.Message(w, http.StatusNotFound, msgUserNotFound)
 		return
 	}
-	if errors.Is(err, ErrEmailTaken) {
+	if errors.Is(err, user.ErrEmailTaken) {
 		api.Error(w, r, api.ValidationErrors{"email": {msgEmailTaken}})
 		return
 	}
@@ -229,9 +225,9 @@ func (h *Handler) AdminUpdate(w http.ResponseWriter, r *http.Request) {
 	api.JSON(w, http.StatusOK, u)
 }
 
-// AdminDestroy handles DELETE /api/admin/users/{id}.
-func (h *Handler) AdminDestroy(w http.ResponseWriter, r *http.Request) {
-	id, ok := parseID(r)
+// Destroy handles DELETE /api/admin/users/{id}.
+func (h *UserHandler) Destroy(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseURLID(r, "id")
 	if !ok {
 		api.Message(w, http.StatusNotFound, msgUserNotFound)
 		return
@@ -248,7 +244,7 @@ func (h *Handler) AdminDestroy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	err := h.users.Delete(r.Context(), id)
-	if errors.Is(err, ErrNotFound) {
+	if errors.Is(err, user.ErrNotFound) {
 		api.Message(w, http.StatusNotFound, msgUserNotFound)
 		return
 	}
@@ -260,11 +256,11 @@ func (h *Handler) AdminDestroy(w http.ResponseWriter, r *http.Request) {
 	api.NoContent(w)
 }
 
-// AdminSearch handles GET /api/admin/users/search?q=...
-func (h *Handler) AdminSearch(w http.ResponseWriter, r *http.Request) {
+// Search handles GET /api/admin/users/search?q=...
+func (h *UserHandler) Search(w http.ResponseWriter, r *http.Request) {
 	query := strings.TrimSpace(r.URL.Query().Get("q"))
 	if query == "" {
-		api.JSON(w, http.StatusOK, []SearchResult{})
+		api.JSON(w, http.StatusOK, []user.SearchResult{})
 		return
 	}
 
@@ -274,32 +270,10 @@ func (h *Handler) AdminSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if results == nil {
-		results = []SearchResult{}
+		results = []user.SearchResult{}
 	}
 
 	api.JSON(w, http.StatusOK, results)
-}
-
-func parseID(r *http.Request) (int64, bool) {
-	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
-	if err != nil || id <= 0 {
-		return 0, false
-	}
-
-	return id, true
-}
-
-func parseSort(raw string) (field, direction string) {
-	field, direction, ok := strings.Cut(raw, ":")
-	if !ok {
-		return "", ""
-	}
-
-	return strings.TrimSpace(field), strings.TrimSpace(direction)
-}
-
-func normalizeEmail(email string) string {
-	return strings.ToLower(strings.TrimSpace(email))
 }
 
 func decodeAndCollectValidation(w http.ResponseWriter, r *http.Request, dst any) (api.ValidationErrors, error) {

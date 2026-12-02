@@ -1,21 +1,20 @@
-package customer_test
+package admin_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 
 	"github.com/munchdash/go-backend/internal/customer"
+	"github.com/munchdash/go-backend/internal/http/admin"
 	"github.com/munchdash/go-backend/internal/user"
 )
 
-type fakeStore struct {
+type fakeCustomerStore struct {
 	listFn          func(ctx context.Context, params customer.ListParams) ([]*user.User, int64, error)
 	findByIDFn      func(ctx context.Context, id int64) (*user.User, error)
 	activateFn      func(ctx context.Context, id int64) (*user.User, error)
@@ -27,94 +26,73 @@ type fakeStore struct {
 	deleteAddressFn func(ctx context.Context, customerID, addressID int64) error
 }
 
-func (f *fakeStore) List(ctx context.Context, params customer.ListParams) ([]*user.User, int64, error) {
+func (f *fakeCustomerStore) List(ctx context.Context, params customer.ListParams) ([]*user.User, int64, error) {
 	return f.listFn(ctx, params)
 }
 
-func (f *fakeStore) FindByID(ctx context.Context, id int64) (*user.User, error) {
+func (f *fakeCustomerStore) FindByID(ctx context.Context, id int64) (*user.User, error) {
 	return f.findByIDFn(ctx, id)
 }
 
-func (f *fakeStore) Activate(ctx context.Context, id int64) (*user.User, error) {
+func (f *fakeCustomerStore) Activate(ctx context.Context, id int64) (*user.User, error) {
 	return f.activateFn(ctx, id)
 }
 
-func (f *fakeStore) Deactivate(ctx context.Context, id int64) (*user.User, error) {
+func (f *fakeCustomerStore) Deactivate(ctx context.Context, id int64) (*user.User, error) {
 	return f.deactivateFn(ctx, id)
 }
 
-func (f *fakeStore) ListOrders(ctx context.Context, customerID int64, params customer.OrderListParams) ([]*customer.Order, int64, error) {
+func (f *fakeCustomerStore) ListOrders(ctx context.Context, customerID int64, params customer.OrderListParams) ([]*customer.Order, int64, error) {
 	return f.listOrdersFn(ctx, customerID, params)
 }
 
-func (f *fakeStore) ListAddresses(ctx context.Context, customerID int64) ([]*customer.Address, error) {
+func (f *fakeCustomerStore) ListAddresses(ctx context.Context, customerID int64) ([]*customer.Address, error) {
 	return f.listAddressesFn(ctx, customerID)
 }
 
-func (f *fakeStore) CreateAddress(ctx context.Context, customerID int64, params customer.CreateAddressParams) (*customer.Address, error) {
+func (f *fakeCustomerStore) CreateAddress(ctx context.Context, customerID int64, params customer.CreateAddressParams) (*customer.Address, error) {
 	return f.createAddressFn(ctx, customerID, params)
 }
 
-func (f *fakeStore) UpdateAddress(ctx context.Context, customerID, addressID int64, params customer.UpdateAddressParams) (*customer.Address, error) {
+func (f *fakeCustomerStore) UpdateAddress(ctx context.Context, customerID, addressID int64, params customer.UpdateAddressParams) (*customer.Address, error) {
 	return f.updateAddressFn(ctx, customerID, addressID, params)
 }
 
-func (f *fakeStore) DeleteAddress(ctx context.Context, customerID, addressID int64) error {
+func (f *fakeCustomerStore) DeleteAddress(ctx context.Context, customerID, addressID int64) error {
 	return f.deleteAddressFn(ctx, customerID, addressID)
 }
 
-func newTestRouter(t *testing.T, store *fakeStore) http.Handler {
+func newCustomerTestRouter(t *testing.T, store *fakeCustomerStore) http.Handler {
 	t.Helper()
 
-	h, err := customer.NewHandler(customer.HandlerOptions{Customers: store})
+	h, err := admin.NewCustomerHandler(admin.CustomerHandlerOptions{Customers: store})
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	r := chi.NewRouter()
 	r.Route("/api/admin/customers", func(r chi.Router) {
-		r.Get("/", h.AdminList)
+		r.Get("/", h.List)
 		r.Route("/{id}", func(r chi.Router) {
-			r.Get("/", h.AdminView)
-			r.Get("/orders", h.AdminOrders)
-			r.Get("/addresses", h.AdminAddresses)
-			r.Post("/addresses", h.AdminStoreAddress)
-			r.Put("/addresses/{addressId}", h.AdminUpdateAddress)
-			r.Delete("/addresses/{addressId}", h.AdminDestroyAddress)
-			r.Post("/activate", h.AdminActivate)
-			r.Post("/deactivate", h.AdminDeactivate)
+			r.Get("/", h.View)
+			r.Get("/orders", h.Orders)
+			r.Get("/addresses", h.Addresses)
+			r.Post("/addresses", h.StoreAddress)
+			r.Put("/addresses/{addressId}", h.UpdateAddress)
+			r.Delete("/addresses/{addressId}", h.DestroyAddress)
+			r.Post("/activate", h.Activate)
+			r.Post("/deactivate", h.Deactivate)
 		})
 	})
 
 	return r
 }
 
-func doRequest(t *testing.T, h http.Handler, method, target string, body any) *httptest.ResponseRecorder {
-	t.Helper()
-
-	var reader *bytes.Reader
-	if body != nil {
-		b, err := json.Marshal(body)
-		if err != nil {
-			t.Fatal(err)
-		}
-		reader = bytes.NewReader(b)
-	} else {
-		reader = bytes.NewReader(nil)
-	}
-
-	req := httptest.NewRequest(method, target, reader)
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	return rec
-}
-
-func TestAdminList(t *testing.T) {
+func TestCustomerList(t *testing.T) {
 	now := time.Now().UTC()
 	var gotParams customer.ListParams
 
-	store := &fakeStore{
+	store := &fakeCustomerStore{
 		listFn: func(_ context.Context, params customer.ListParams) ([]*user.User, int64, error) {
 			gotParams = params
 			return []*user.User{
@@ -123,7 +101,7 @@ func TestAdminList(t *testing.T) {
 		},
 	}
 
-	r := newTestRouter(t, store)
+	r := newCustomerTestRouter(t, store)
 	rec := doRequest(t, r, http.MethodGet, "http://localhost:8080/api/admin/customers?page=2&per_page=10&sort=name:asc&search=ada", nil)
 
 	if rec.Code != http.StatusOK {
@@ -142,15 +120,15 @@ func TestAdminList(t *testing.T) {
 	}
 }
 
-func TestAdminView(t *testing.T) {
+func TestCustomerView(t *testing.T) {
 	t.Run("returns customer envelope", func(t *testing.T) {
-		store := &fakeStore{
+		store := &fakeCustomerStore{
 			findByIDFn: func(_ context.Context, id int64) (*user.User, error) {
 				return &user.User{ID: id, Name: "Jane", Email: "jane@munchdash.com", Role: user.RoleCustomer, Status: user.StatusActive}, nil
 			},
 		}
 
-		rec := doRequest(t, newTestRouter(t, store), http.MethodGet, "/api/admin/customers/5", nil)
+		rec := doRequest(t, newCustomerTestRouter(t, store), http.MethodGet, "/api/admin/customers/5", nil)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200, body = %s", rec.Code, rec.Body.String())
 		}
@@ -172,13 +150,13 @@ func TestAdminView(t *testing.T) {
 	})
 
 	t.Run("returns 404 when user is not a customer", func(t *testing.T) {
-		store := &fakeStore{
+		store := &fakeCustomerStore{
 			findByIDFn: func(_ context.Context, _ int64) (*user.User, error) {
 				return nil, customer.ErrNotCustomer
 			},
 		}
 
-		rec := doRequest(t, newTestRouter(t, store), http.MethodGet, "/api/admin/customers/5", nil)
+		rec := doRequest(t, newCustomerTestRouter(t, store), http.MethodGet, "/api/admin/customers/5", nil)
 		if rec.Code != http.StatusNotFound {
 			t.Fatalf("status = %d, want 404", rec.Code)
 		}
@@ -193,12 +171,12 @@ func TestAdminView(t *testing.T) {
 	})
 
 	t.Run("returns 404 on invalid or missing customer id", func(t *testing.T) {
-		store := &fakeStore{
+		store := &fakeCustomerStore{
 			findByIDFn: func(_ context.Context, _ int64) (*user.User, error) {
 				return nil, customer.ErrNotFound
 			},
 		}
-		r := newTestRouter(t, store)
+		r := newCustomerTestRouter(t, store)
 
 		if rec := doRequest(t, r, http.MethodGet, "/api/admin/customers/abc", nil); rec.Code != http.StatusNotFound {
 			t.Fatalf("invalid id status = %d, want 404", rec.Code)
@@ -209,11 +187,11 @@ func TestAdminView(t *testing.T) {
 	})
 }
 
-func TestAdminOrders(t *testing.T) {
+func TestCustomerOrders(t *testing.T) {
 	var gotCustomerID int64
 	var gotParams customer.OrderListParams
 
-	store := &fakeStore{
+	store := &fakeCustomerStore{
 		listOrdersFn: func(_ context.Context, customerID int64, params customer.OrderListParams) ([]*customer.Order, int64, error) {
 			gotCustomerID = customerID
 			gotParams = params
@@ -223,7 +201,7 @@ func TestAdminOrders(t *testing.T) {
 		},
 	}
 
-	rec := doRequest(t, newTestRouter(t, store), http.MethodGet, "http://localhost:8080/api/admin/customers/7/orders?page=1&per_page=15&sort=total_amount:asc", nil)
+	rec := doRequest(t, newCustomerTestRouter(t, store), http.MethodGet, "http://localhost:8080/api/admin/customers/7/orders?page=1&per_page=15&sort=total_amount:asc", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200, body = %s", rec.Code, rec.Body.String())
 	}
@@ -240,15 +218,15 @@ func TestAdminOrders(t *testing.T) {
 	}
 }
 
-func TestAdminAddressesCRUD(t *testing.T) {
+func TestCustomerAddressesCRUD(t *testing.T) {
 	t.Run("lists addresses inside success envelope", func(t *testing.T) {
-		store := &fakeStore{
+		store := &fakeCustomerStore{
 			listAddressesFn: func(_ context.Context, _ int64) ([]*customer.Address, error) {
 				return []*customer.Address{}, nil
 			},
 		}
 
-		rec := doRequest(t, newTestRouter(t, store), http.MethodGet, "/api/admin/customers/4/addresses", nil)
+		rec := doRequest(t, newCustomerTestRouter(t, store), http.MethodGet, "/api/admin/customers/4/addresses", nil)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200, body = %s", rec.Code, rec.Body.String())
 		}
@@ -267,7 +245,7 @@ func TestAdminAddressesCRUD(t *testing.T) {
 
 	t.Run("creates address with numeric and string coordinates and returns 201", func(t *testing.T) {
 		var gotParams customer.CreateAddressParams
-		store := &fakeStore{
+		store := &fakeCustomerStore{
 			createAddressFn: func(_ context.Context, customerID int64, params customer.CreateAddressParams) (*customer.Address, error) {
 				gotParams = params
 				return &customer.Address{
@@ -284,7 +262,7 @@ func TestAdminAddressesCRUD(t *testing.T) {
 			},
 		}
 
-		rec := doRequest(t, newTestRouter(t, store), http.MethodPost, "/api/admin/customers/4/addresses", map[string]any{
+		rec := doRequest(t, newCustomerTestRouter(t, store), http.MethodPost, "/api/admin/customers/4/addresses", map[string]any{
 			"label":      "Home",
 			"address":    "12 Admiralty Way",
 			"city":       "Lagos",
@@ -302,7 +280,7 @@ func TestAdminAddressesCRUD(t *testing.T) {
 	})
 
 	t.Run("validates required fields and coordinate bounds on create", func(t *testing.T) {
-		rec := doRequest(t, newTestRouter(t, &fakeStore{}), http.MethodPost, "/api/admin/customers/4/addresses", map[string]any{
+		rec := doRequest(t, newCustomerTestRouter(t, &fakeCustomerStore{}), http.MethodPost, "/api/admin/customers/4/addresses", map[string]any{
 			"address":    "   ",
 			"city":       "",
 			"latitude":   95.5,
@@ -327,14 +305,14 @@ func TestAdminAddressesCRUD(t *testing.T) {
 
 	t.Run("updates partial fields and distinguishes explicit null from omitted", func(t *testing.T) {
 		var gotParams customer.UpdateAddressParams
-		store := &fakeStore{
+		store := &fakeCustomerStore{
 			updateAddressFn: func(_ context.Context, customerID, addressID int64, params customer.UpdateAddressParams) (*customer.Address, error) {
 				gotParams = params
 				return &customer.Address{ID: addressID, UserID: customerID, Address: "Old", City: "Lagos", State: "Lagos"}, nil
 			},
 		}
 
-		rec := doRequest(t, newTestRouter(t, store), http.MethodPut, "/api/admin/customers/4/addresses/9", map[string]any{
+		rec := doRequest(t, newCustomerTestRouter(t, store), http.MethodPut, "/api/admin/customers/4/addresses/9", map[string]any{
 			"label":      nil,
 			"city":       "Abuja",
 			"is_default": true,
@@ -354,7 +332,7 @@ func TestAdminAddressesCRUD(t *testing.T) {
 	})
 
 	t.Run("rejects empty required field when supplied on update", func(t *testing.T) {
-		rec := doRequest(t, newTestRouter(t, &fakeStore{}), http.MethodPut, "/api/admin/customers/4/addresses/9", map[string]any{
+		rec := doRequest(t, newCustomerTestRouter(t, &fakeCustomerStore{}), http.MethodPut, "/api/admin/customers/4/addresses/9", map[string]any{
 			"address": "",
 		})
 		if rec.Code != http.StatusUnprocessableEntity {
@@ -363,13 +341,13 @@ func TestAdminAddressesCRUD(t *testing.T) {
 	})
 
 	t.Run("returns 404 when deleting missing or unowned address", func(t *testing.T) {
-		store := &fakeStore{
+		store := &fakeCustomerStore{
 			deleteAddressFn: func(_ context.Context, _, _ int64) error {
 				return customer.ErrAddressNotFound
 			},
 		}
 
-		rec := doRequest(t, newTestRouter(t, store), http.MethodDelete, "/api/admin/customers/4/addresses/99", nil)
+		rec := doRequest(t, newCustomerTestRouter(t, store), http.MethodDelete, "/api/admin/customers/4/addresses/99", nil)
 		if rec.Code != http.StatusNotFound {
 			t.Fatalf("status = %d, want 404, body = %s", rec.Code, rec.Body.String())
 		}
@@ -384,13 +362,13 @@ func TestAdminAddressesCRUD(t *testing.T) {
 	})
 
 	t.Run("deletes address and returns 200 success JSON", func(t *testing.T) {
-		store := &fakeStore{
+		store := &fakeCustomerStore{
 			deleteAddressFn: func(_ context.Context, _, _ int64) error {
 				return nil
 			},
 		}
 
-		rec := doRequest(t, newTestRouter(t, store), http.MethodDelete, "/api/admin/customers/4/addresses/9", nil)
+		rec := doRequest(t, newCustomerTestRouter(t, store), http.MethodDelete, "/api/admin/customers/4/addresses/9", nil)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200, body = %s", rec.Code, rec.Body.String())
 		}
@@ -405,8 +383,8 @@ func TestAdminAddressesCRUD(t *testing.T) {
 	})
 }
 
-func TestAdminActivateAndDeactivate(t *testing.T) {
-	store := &fakeStore{
+func TestCustomerActivateAndDeactivate(t *testing.T) {
+	store := &fakeCustomerStore{
 		activateFn: func(_ context.Context, id int64) (*user.User, error) {
 			return &user.User{ID: id, Name: "Jane", Email: "jane@munchdash.com", Role: user.RoleCustomer, Status: user.StatusActive}, nil
 		},
@@ -414,7 +392,7 @@ func TestAdminActivateAndDeactivate(t *testing.T) {
 			return &user.User{ID: id, Name: "Jane", Email: "jane@munchdash.com", Role: user.RoleCustomer, Status: user.StatusInactive}, nil
 		},
 	}
-	r := newTestRouter(t, store)
+	r := newCustomerTestRouter(t, store)
 
 	actRec := doRequest(t, r, http.MethodPost, "/api/admin/customers/4/activate", nil)
 	if actRec.Code != http.StatusOK {

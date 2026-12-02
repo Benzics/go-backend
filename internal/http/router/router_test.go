@@ -19,6 +19,7 @@ import (
 	"github.com/munchdash/go-backend/internal/auth"
 	"github.com/munchdash/go-backend/internal/customer"
 	"github.com/munchdash/go-backend/internal/database"
+	"github.com/munchdash/go-backend/internal/http/admin"
 	"github.com/munchdash/go-backend/internal/http/router"
 	"github.com/munchdash/go-backend/internal/user"
 )
@@ -65,7 +66,7 @@ func newTestApp(t *testing.T) *testApp {
 	tokens := auth.NewTokenService(pool, time.Hour)
 	cookie := auth.CookieConfig{Name: cookieName, Secure: true, SameSite: http.SameSiteLaxMode, MaxAge: time.Hour}
 
-	authHandler, err := auth.NewHandler(auth.HandlerOptions{
+	authHandler, err := admin.NewAuthHandler(admin.AuthHandlerOptions{
 		Users:      users,
 		Tokens:     tokens,
 		Throttle:   auth.NewLoginThrottle(5, time.Minute),
@@ -76,7 +77,7 @@ func newTestApp(t *testing.T) *testApp {
 		t.Fatal(err)
 	}
 
-	userHandler, err := user.NewHandler(user.HandlerOptions{
+	userHandler, err := admin.NewUserHandler(admin.UserHandlerOptions{
 		Users:       users,
 		CurrentUser: auth.UserFromContext,
 		BcryptCost:  bcrypt.MinCost,
@@ -85,7 +86,7 @@ func newTestApp(t *testing.T) *testApp {
 		t.Fatal(err)
 	}
 
-	customerHandler, err := customer.NewHandler(customer.HandlerOptions{
+	customerHandler, err := admin.NewCustomerHandler(admin.CustomerHandlerOptions{
 		Customers: customers,
 	})
 	if err != nil {
@@ -93,12 +94,14 @@ func newTestApp(t *testing.T) *testApp {
 	}
 
 	handler, err := router.New(router.Options{
-		DB:                 pool,
-		Users:              users,
-		Tokens:             tokens,
-		AuthHandler:        authHandler,
-		UserHandler:        userHandler,
-		CustomerHandler:    customerHandler,
+		DB:     pool,
+		Users:  users,
+		Tokens: tokens,
+		Admin: admin.Handlers{
+			Auth:      authHandler,
+			Users:     userHandler,
+			Customers: customerHandler,
+		},
 		AuthCookie:         cookie,
 		CORSAllowedOrigins: []string{frontendOrigin},
 		RequestTimeout:     10 * time.Second,
@@ -568,11 +571,11 @@ func TestHealth(t *testing.T) {
 }
 
 func TestAdminUsersRoutesMatchWithoutTrailingSlash(t *testing.T) {
-	authHandler, err := auth.NewHandler(auth.HandlerOptions{BcryptCost: bcrypt.MinCost})
+	authHandler, err := admin.NewAuthHandler(admin.AuthHandlerOptions{BcryptCost: bcrypt.MinCost})
 	if err != nil {
 		t.Fatal(err)
 	}
-	userHandler, err := user.NewHandler(user.HandlerOptions{
+	userHandler, err := admin.NewUserHandler(admin.UserHandlerOptions{
 		Users:       user.NewRepository(nil),
 		CurrentUser: auth.UserFromContext,
 		BcryptCost:  bcrypt.MinCost,
@@ -580,7 +583,7 @@ func TestAdminUsersRoutesMatchWithoutTrailingSlash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	customerHandler, err := customer.NewHandler(customer.HandlerOptions{
+	customerHandler, err := admin.NewCustomerHandler(admin.CustomerHandlerOptions{
 		Customers: customer.NewRepository(nil),
 	})
 	if err != nil {
@@ -588,9 +591,11 @@ func TestAdminUsersRoutesMatchWithoutTrailingSlash(t *testing.T) {
 	}
 
 	h, err := router.New(router.Options{
-		AuthHandler:        authHandler,
-		UserHandler:        userHandler,
-		CustomerHandler:    customerHandler,
+		Admin: admin.Handlers{
+			Auth:      authHandler,
+			Users:     userHandler,
+			Customers: customerHandler,
+		},
 		AuthCookie:         auth.CookieConfig{Name: cookieName},
 		CORSAllowedOrigins: []string{frontendOrigin},
 		RequestTimeout:     5 * time.Second,

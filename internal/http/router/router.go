@@ -12,7 +12,7 @@ import (
 	"github.com/go-chi/httprate"
 
 	"github.com/munchdash/go-backend/internal/auth"
-	"github.com/munchdash/go-backend/internal/customer"
+	"github.com/munchdash/go-backend/internal/http/admin"
 	"github.com/munchdash/go-backend/internal/http/api"
 	"github.com/munchdash/go-backend/internal/user"
 )
@@ -25,9 +25,7 @@ type Options struct {
 	DB                 Pinger
 	Users              *user.Repository
 	Tokens             *auth.TokenService
-	AuthHandler        *auth.Handler
-	UserHandler        *user.Handler
-	CustomerHandler    *customer.Handler
+	Admin              admin.Handlers
 	AuthCookie         auth.CookieConfig
 	CORSAllowedOrigins []string
 	APIRateLimit       int
@@ -71,46 +69,11 @@ func New(opts Options) (http.Handler, error) {
 		}
 
 		r.Route("/admin", func(r chi.Router) {
-			r.Post("/login", opts.AuthHandler.AdminLogin)
-
-			r.Group(func(r chi.Router) {
-				r.Use(auth.Authenticate(opts.Tokens, opts.Users, opts.AuthCookie))
-
-				// Any authenticated user may log out, so a deactivated or demoted admin can still clear their session.
-				r.Post("/logout", opts.AuthHandler.AdminLogout)
-
-				r.Group(func(r chi.Router) {
-					r.Use(auth.RequireRole(user.RoleAdmin))
-
-					r.Get("/user", opts.AuthHandler.CurrentUser)
-					r.Post("/register", opts.AuthHandler.AdminRegister)
-
-					if opts.UserHandler != nil {
-						r.Route("/users", func(r chi.Router) {
-							r.Get("/", opts.UserHandler.AdminList)
-							r.Post("/add", opts.UserHandler.AdminStore)
-							r.Get("/search", opts.UserHandler.AdminSearch)
-							r.Put("/{id}", opts.UserHandler.AdminUpdate)
-							r.Delete("/{id}", opts.UserHandler.AdminDestroy)
-						})
-					}
-
-					if opts.CustomerHandler != nil {
-						r.Route("/customers", func(r chi.Router) {
-							r.Get("/", opts.CustomerHandler.AdminList)
-							r.Route("/{id}", func(r chi.Router) {
-								r.Get("/", opts.CustomerHandler.AdminView)
-								r.Get("/orders", opts.CustomerHandler.AdminOrders)
-								r.Get("/addresses", opts.CustomerHandler.AdminAddresses)
-								r.Post("/addresses", opts.CustomerHandler.AdminStoreAddress)
-								r.Put("/addresses/{addressId}", opts.CustomerHandler.AdminUpdateAddress)
-								r.Delete("/addresses/{addressId}", opts.CustomerHandler.AdminDestroyAddress)
-								r.Post("/activate", opts.CustomerHandler.AdminActivate)
-								r.Post("/deactivate", opts.CustomerHandler.AdminDeactivate)
-							})
-						})
-					}
-				})
+			admin.RegisterRoutes(r, admin.RouteOptions{
+				Users:      opts.Users,
+				Tokens:     opts.Tokens,
+				AuthCookie: opts.AuthCookie,
+				Handlers:   opts.Admin,
 			})
 		})
 	})

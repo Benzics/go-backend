@@ -1,0 +1,107 @@
+package admin
+
+import (
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/munchdash/go-backend/internal/auth"
+	"github.com/munchdash/go-backend/internal/user"
+)
+
+const (
+	defaultPerPage = 20
+	maxPerPage     = 100
+
+	msgEmailTaken = "The email has already been taken."
+)
+
+// Handlers groups all admin HTTP controllers.
+type Handlers struct {
+	Auth      *AuthHandler
+	Users     *UserHandler
+	Customers *CustomerHandler
+}
+
+// RouteOptions configures the /api/admin route group.
+type RouteOptions struct {
+	Users      *user.Repository
+	Tokens     *auth.TokenService
+	AuthCookie auth.CookieConfig
+	Handlers   Handlers
+}
+
+// RegisterRoutes mounts all admin endpoints onto the given sub-router.
+func RegisterRoutes(r chi.Router, opts RouteOptions) {
+	if opts.Handlers.Auth != nil {
+		r.Post("/login", opts.Handlers.Auth.Login)
+	}
+
+	r.Group(func(r chi.Router) {
+		r.Use(auth.Authenticate(opts.Tokens, opts.Users, opts.AuthCookie))
+
+		// Any authenticated user may log out, so a deactivated or demoted admin can still clear their session.
+		if opts.Handlers.Auth != nil {
+			r.Post("/logout", opts.Handlers.Auth.Logout)
+		}
+
+		r.Group(func(r chi.Router) {
+			r.Use(auth.RequireRole(user.RoleAdmin))
+
+			if opts.Handlers.Auth != nil {
+				r.Get("/user", opts.Handlers.Auth.CurrentUser)
+				r.Post("/register", opts.Handlers.Auth.Register)
+			}
+
+			if opts.Handlers.Users != nil {
+				r.Route("/users", func(r chi.Router) {
+					r.Get("/", opts.Handlers.Users.List)
+					r.Post("/add", opts.Handlers.Users.Store)
+					r.Get("/search", opts.Handlers.Users.Search)
+					r.Put("/{id}", opts.Handlers.Users.Update)
+					r.Delete("/{id}", opts.Handlers.Users.Destroy)
+				})
+			}
+
+			if opts.Handlers.Customers != nil {
+				r.Route("/customers", func(r chi.Router) {
+					r.Get("/", opts.Handlers.Customers.List)
+					r.Route("/{id}", func(r chi.Router) {
+						r.Get("/", opts.Handlers.Customers.View)
+						r.Get("/orders", opts.Handlers.Customers.Orders)
+						r.Get("/addresses", opts.Handlers.Customers.Addresses)
+						r.Post("/addresses", opts.Handlers.Customers.StoreAddress)
+						r.Put("/addresses/{addressId}", opts.Handlers.Customers.UpdateAddress)
+						r.Delete("/addresses/{addressId}", opts.Handlers.Customers.DestroyAddress)
+						r.Post("/activate", opts.Handlers.Customers.Activate)
+						r.Post("/deactivate", opts.Handlers.Customers.Deactivate)
+					})
+				})
+			}
+		})
+	})
+}
+
+func parseURLID(r *http.Request, param string) (int64, bool) {
+	id, err := strconv.ParseInt(chi.URLParam(r, param), 10, 64)
+	if err != nil || id <= 0 {
+		return 0, false
+	}
+
+	return id, true
+}
+
+func parseSort(raw string) (field, direction string) {
+	field, direction, ok := strings.Cut(raw, ":")
+	if !ok {
+		return "", ""
+	}
+
+	return strings.TrimSpace(field), strings.TrimSpace(direction)
+}
+
+func normalizeEmail(email string) string {
+	return strings.ToLower(strings.TrimSpace(email))
+}

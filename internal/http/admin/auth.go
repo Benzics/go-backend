@@ -1,4 +1,4 @@
-package auth
+package admin
 
 import (
 	"errors"
@@ -10,6 +10,7 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/munchdash/go-backend/internal/auth"
 	"github.com/munchdash/go-backend/internal/http/api"
 	"github.com/munchdash/go-backend/internal/user"
 )
@@ -19,34 +20,33 @@ const (
 
 	msgFailed      = "These credentials do not match our records."
 	msgDeactivated = "Your account has been deactivated. Please contact support."
-	msgEmailTaken  = "The email has already been taken."
 )
 
-type HandlerOptions struct {
+type AuthHandlerOptions struct {
 	Users      *user.Repository
-	Tokens     *TokenService
-	Throttle   *LoginThrottle
-	Cookie     CookieConfig
+	Tokens     *auth.TokenService
+	Throttle   *auth.LoginThrottle
+	Cookie     auth.CookieConfig
 	BcryptCost int
 }
 
-type Handler struct {
+type AuthHandler struct {
 	users      *user.Repository
-	tokens     *TokenService
-	throttle   *LoginThrottle
-	cookie     CookieConfig
+	tokens     *auth.TokenService
+	throttle   *auth.LoginThrottle
+	cookie     auth.CookieConfig
 	bcryptCost int
 	// dummyHash is compared against when the email is unknown, so response timing doesn't reveal which emails exist.
 	dummyHash []byte
 }
 
-func NewHandler(opts HandlerOptions) (*Handler, error) {
+func NewAuthHandler(opts AuthHandlerOptions) (*AuthHandler, error) {
 	dummyHash, err := bcrypt.GenerateFromPassword([]byte("munchdash-dummy-password"), opts.BcryptCost)
 	if err != nil {
 		return nil, fmt.Errorf("create dummy hash: %w", err)
 	}
 
-	return &Handler{
+	return &AuthHandler{
 		users:      opts.Users,
 		tokens:     opts.Tokens,
 		throttle:   opts.Throttle,
@@ -66,8 +66,8 @@ type loginResponse struct {
 	User *user.User `json:"user"`
 }
 
-// AdminLogin handles POST /api/admin/login.
-func (h *Handler) AdminLogin(w http.ResponseWriter, r *http.Request) {
+// Login handles POST /api/admin/login.
+func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	var in loginRequest
 	if err := api.DecodeAndValidate(w, r, &in); err != nil {
 		api.Error(w, r, err)
@@ -119,9 +119,9 @@ func (h *Handler) AdminLogin(w http.ResponseWriter, r *http.Request) {
 	api.JSON(w, http.StatusOK, loginResponse{User: u})
 }
 
-// AdminLogout handles POST /api/admin/logout by revoking the current token and clearing the auth cookie.
-func (h *Handler) AdminLogout(w http.ResponseWriter, r *http.Request) {
-	token, ok := TokenFromContext(r.Context())
+// Logout handles POST /api/admin/logout by revoking the current token and clearing the auth cookie.
+func (h *AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
+	token, ok := auth.TokenFromContext(r.Context())
 	if !ok {
 		api.Unauthenticated(w)
 		return
@@ -137,8 +137,8 @@ func (h *Handler) AdminLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 // CurrentUser handles GET /api/admin/user, returning the authenticated user as a bare object like Laravel did.
-func (h *Handler) CurrentUser(w http.ResponseWriter, r *http.Request) {
-	u, ok := UserFromContext(r.Context())
+func (h *AuthHandler) CurrentUser(w http.ResponseWriter, r *http.Request) {
+	u, ok := auth.UserFromContext(r.Context())
 	if !ok {
 		api.Unauthenticated(w)
 		return
@@ -159,8 +159,8 @@ type registerResponse struct {
 	User *user.User `json:"user"`
 }
 
-// AdminRegister handles POST /api/admin/register. Only authenticated admins can create admins.
-func (h *Handler) AdminRegister(w http.ResponseWriter, r *http.Request) {
+// Register handles POST /api/admin/register. Only authenticated admins can create admins.
+func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 	var in registerRequest
 	if err := api.DecodeAndValidate(w, r, &in); err != nil {
 		api.Error(w, r, err)
@@ -195,10 +195,6 @@ func (h *Handler) AdminRegister(w http.ResponseWriter, r *http.Request) {
 
 func emailError(message string) api.ValidationErrors {
 	return api.ValidationErrors{"email": {message}}
-}
-
-func normalizeEmail(email string) string {
-	return strings.ToLower(strings.TrimSpace(email))
 }
 
 func clientIP(r *http.Request) string {

@@ -14,6 +14,7 @@ import (
 	"github.com/munchdash/go-backend/internal/config"
 	"github.com/munchdash/go-backend/internal/customer"
 	"github.com/munchdash/go-backend/internal/database"
+	"github.com/munchdash/go-backend/internal/http/admin"
 	"github.com/munchdash/go-backend/internal/http/router"
 	"github.com/munchdash/go-backend/internal/user"
 )
@@ -62,7 +63,7 @@ func run() error {
 		MaxAge:   cfg.TokenTTL,
 	}
 
-	authHandler, err := auth.NewHandler(auth.HandlerOptions{
+	adminAuthHandler, err := admin.NewAuthHandler(admin.AuthHandlerOptions{
 		Users:      users,
 		Tokens:     tokens,
 		Throttle:   throttle,
@@ -73,7 +74,7 @@ func run() error {
 		return err
 	}
 
-	userHandler, err := user.NewHandler(user.HandlerOptions{
+	adminUserHandler, err := admin.NewUserHandler(admin.UserHandlerOptions{
 		Users:       users,
 		CurrentUser: auth.UserFromContext,
 		BcryptCost:  cfg.BcryptCost,
@@ -82,7 +83,7 @@ func run() error {
 		return err
 	}
 
-	customerHandler, err := customer.NewHandler(customer.HandlerOptions{
+	adminCustomerHandler, err := admin.NewCustomerHandler(admin.CustomerHandlerOptions{
 		Customers: customers,
 	})
 	if err != nil {
@@ -90,12 +91,14 @@ func run() error {
 	}
 
 	handler, err := router.New(router.Options{
-		DB:                 pool,
-		Users:              users,
-		Tokens:             tokens,
-		AuthHandler:        authHandler,
-		UserHandler:        userHandler,
-		CustomerHandler:    customerHandler,
+		DB:     pool,
+		Users:  users,
+		Tokens: tokens,
+		Admin: admin.Handlers{
+			Auth:      adminAuthHandler,
+			Users:     adminUserHandler,
+			Customers: adminCustomerHandler,
+		},
 		AuthCookie:         cookie,
 		CORSAllowedOrigins: cfg.CORSAllowedOrigins,
 		APIRateLimit:       cfg.APIRateLimit,
