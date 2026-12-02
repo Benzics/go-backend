@@ -15,26 +15,27 @@ We are rewriting an existing Laravel backend in Go. The Next.js frontend already
 /api               OpenAPI spec (source of truth for the contract)
 ```
 
-Go service layout:
+Go service layout (package-by-domain):
 
 ```
-backend-go/
-  cmd/api/main.go            entrypoint, wiring only
+go-backend/
+  cmd/
+    api/main.go              API entrypoint, wiring only
+    migrate/main.go          migration runner
+    seed-admin/main.go       admin seeder
   internal/
     config/                  env parsing, validated at startup
-    http/                    router, middleware, handlers, request/response DTOs
-    service/                 business logic (no HTTP, no SQL)
-    repository/              data access (sqlc-generated + thin wrappers)
-    domain/                  core types and errors
-    auth/                    token/session handling
-    platform/                logger, db, cache, mailer, storage clients
-  db/
-    migrations/              golang-migrate SQL files
-    queries/                 sqlc .sql files
+    auth/                    token/session handling, auth middleware, throttling
+    database/                DB pool, migration runner, and SQL migrations (migrations/)
+    http/                    transport layer: router, shared API helpers (api/), route handlers (e.g. admin/)
+    <domain>/                domain packages (e.g. user/, customer/, order/, kitchen/)
+                               <domain>.go          core types, methods, sentinel errors
+                               repository.go        data access (no net/http)
+                               service.go           business logic when beyond CRUD (no net/http, no SQL)
   Makefile
 ```
 
-Dependencies point inward: `http -> service -> repository -> domain`. Handlers never touch the DB. Services never import `net/http`.
+Dependencies point inward: `http -> <domain> (service -> repository)`. Handlers never touch the DB directly (depend on consumer-side interfaces). Domain packages never import `net/http`.
 
 ## Go stack and conventions
 
@@ -51,8 +52,8 @@ Dependencies point inward: `http -> service -> repository -> domain`. Handlers n
 
 - Pass `context.Context` as the first parameter to anything that does I/O. Respect cancellation and timeouts.
 - Return errors; never panic in request paths. Wrap with `fmt.Errorf("doing x: %w", err)`. Use `errors.Is/As`.
-- Define sentinel/domain errors in `domain/` (`ErrNotFound`, `ErrConflict`, `ErrUnauthorized`, ...) and map them to HTTP status in one place (an error-mapping helper), not in each handler.
-- Accept interfaces, return structs. Define interfaces where they are consumed (the service layer), not where they are implemented.
+- Define sentinel/domain errors in each domain package (e.g. `ErrNotFound`, `ErrConflict`, `ErrUnauthorized`, ...) and map them to HTTP status consistently through shared error-mapping helpers, not ad-hoc per handler.
+- Accept interfaces, return structs. Define interfaces where they are consumed (e.g. in handlers or services), not where they are implemented.
 - Keep functions small and packages cohesive. No `util`/`common`/`helpers` packages.
 - No `init()` side effects. No global mutable state. Dependency injection via constructors.
 - Always set timeouts on `http.Server` and outbound HTTP clients.
@@ -75,7 +76,7 @@ For each endpoint/feature being ported:
 
 1. Locate the Laravel route, controller, form request, policy/middleware, model/scopes, resource/transformer, and any jobs/events/observers it triggers.
 2. Summarize the observable behavior (inputs, validation, auth, side effects, response shape, edge cases) before coding.
-3. Implement in Go (handler -> service -> repository), with tests that assert parity with the Laravel behavior.
+3. Implement in Go (HTTP handler -> domain package service/repository), with tests that assert parity with the Laravel behavior.
 4. Add or update the OpenAPI entry.
 5. Note anything hidden that is easy to miss: model events/observers, global scopes, soft deletes (`deleted_at`), accessors/mutators, mass-assignment rules, `Carbon` timezone handling, queued jobs, scheduled commands, mail/notifications, cache tags.
 
