@@ -21,6 +21,7 @@ import (
 	"github.com/munchdash/go-backend/internal/database"
 	"github.com/munchdash/go-backend/internal/http/admin"
 	"github.com/munchdash/go-backend/internal/http/router"
+	"github.com/munchdash/go-backend/internal/rider"
 	"github.com/munchdash/go-backend/internal/user"
 )
 
@@ -63,6 +64,7 @@ func newTestApp(t *testing.T) *testApp {
 
 	users := user.NewRepository(pool)
 	customers := customer.NewRepository(pool)
+	riders := rider.NewRepository(pool)
 	tokens := auth.NewTokenService(pool, time.Hour)
 	cookie := auth.CookieConfig{Name: cookieName, Secure: true, SameSite: http.SameSiteLaxMode, MaxAge: time.Hour}
 
@@ -93,6 +95,13 @@ func newTestApp(t *testing.T) *testApp {
 		t.Fatal(err)
 	}
 
+	riderHandler, err := admin.NewRiderHandler(admin.RiderHandlerOptions{
+		Riders: riders,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	handler, err := router.New(router.Options{
 		DB:     pool,
 		Users:  users,
@@ -101,6 +110,7 @@ func newTestApp(t *testing.T) *testApp {
 			Auth:      authHandler,
 			Users:     userHandler,
 			Customers: customerHandler,
+			Riders:    riderHandler,
 		},
 		AuthCookie:         cookie,
 		CORSAllowedOrigins: []string{frontendOrigin},
@@ -589,12 +599,19 @@ func TestAdminUsersRoutesMatchWithoutTrailingSlash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	riderHandler, err := admin.NewRiderHandler(admin.RiderHandlerOptions{
+		Riders: rider.NewRepository(nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	h, err := router.New(router.Options{
 		Admin: admin.Handlers{
 			Auth:      authHandler,
 			Users:     userHandler,
 			Customers: customerHandler,
+			Riders:    riderHandler,
 		},
 		AuthCookie:         auth.CookieConfig{Name: cookieName},
 		CORSAllowedOrigins: []string{frontendOrigin},
@@ -624,6 +641,13 @@ func TestAdminUsersRoutesMatchWithoutTrailingSlash(t *testing.T) {
 		{http.MethodDelete, "/api/admin/customers/1/addresses/2"},
 		{http.MethodPost, "/api/admin/customers/1/activate"},
 		{http.MethodPost, "/api/admin/customers/1/deactivate"},
+		{http.MethodGet, "/api/admin/riders?page=1&per_page=10"},
+		{http.MethodGet, "/api/admin/riders/?page=1&per_page=10"},
+		{http.MethodGet, "/api/admin/riders/1"},
+		{http.MethodGet, "/api/admin/riders/1/orders?page=1&per_page=15"},
+		{http.MethodPost, "/api/admin/riders/1/activate"},
+		{http.MethodPost, "/api/admin/riders/1/deactivate"},
+		{http.MethodPut, "/api/admin/riders/1/delivery-status"},
 	}
 
 	for _, tt := range tests {
@@ -1005,6 +1029,211 @@ func TestAdminCustomersEndpoints(t *testing.T) {
 
 		second := items[1].(map[string]any)
 		if second["order_number"] != "ORD-200" || second["rider"] != nil || len(second["order_items"].([]any)) != 0 {
+			t.Fatalf("unexpected second order: %v", second)
+		}
+		_ = order2ID
+	})
+}
+
+func TestAdminRidersEndpoints(t *testing.T) {
+	app := newTestApp(t)
+	ctx := context.Background()
+
+	admin := app.createUser("admin@munchdash.com", user.RoleAdmin, user.StatusActive)
+	customerUser := app.createUser("alice@munchdash.com", user.RoleCustomer, user.StatusActive)
+	kitchenOwner := app.createUser("kitchen@munchdash.com", user.RoleKitchen, user.StatusActive)
+	riderA := app.createUser("chidi@munchdash.com", user.RoleRider, user.StatusActive)
+	riderB := app.createUser("tunde@munchdash.com", user.RoleRider, user.StatusActive)
+	session := app.login(admin.Email)
+
+	t.Run("requires admin auth across rider endpoints", func(t *testing.T) {
+		expectStatus(t, app.get("/api/admin/riders", ""), http.StatusUnauthorized)
+		expectStatus(t, app.get(fmt.Sprintf("/api/admin/riders/%d", riderA.ID), ""), http.StatusUnauthorized)
+		expectStatus(t, app.post(fmt.Sprintf("/api/admin/riders/%d/deactivate", riderA.ID), "", nil), http.StatusUnauthorized)
+		expectStatus(t, app.put(fmt.Sprintf("/api/admin/riders/%d/delivery-status", riderA.ID), "", map[string]any{"delivery_status": "online"}), http.StatusUnauthorized)
+
+		customerToken := app.bearerToken(customerUser)
+		expectStatus(t, app.do(request{method: http.MethodGet, path: "/api/admin/riders", bearer: customerToken}), http.StatusForbidden)
+	})
+
+	t.Run("lists only riders with search, sort, and pagination", func(t *testing.T) {
+		res := app.get("/api/admin/riders?page=1&per_page=10&sort=email:asc", session)
+		expectStatus(t, res, http.StatusOK)
+
+		if res.body["total"] != float64(2) {
+			t.Fatalf("expected 2 riders only, got total=%v", res.body["total"])
+		}
+		data := res.body["data"].([]any)
+		first := data[0].(map[string]any)
+		if first["email"] != "chidi@munchdash.com" {
+			t.Fatalf("expected chidi first, got %v", first["email"])
+		}
+
+		filtered := app.get("/api/admin/riders?search=tunde", session)
+		expectStatus(t, filtered, http.StatusOK)
+		if filtered.body["total"] != float64(1) {
+			t.Fatalf("expected 1 filtered rider, got %v", filtered.body["total"])
+		}
+	})
+
+	t.Run("views rider and rejects non-rider with 404", func(t *testing.T) {
+		res := app.get(fmt.Sprintf("/api/admin/riders/%d", riderA.ID), session)
+		expectStatus(t, res, http.StatusOK)
+		if res.body["success"] != true || res.body["message"] != "Rider retrieved successfully" {
+			t.Fatalf("unexpected view envelope: %v", res.body)
+		}
+		u := res.body["data"].(map[string]any)
+		if u["email"] != riderA.Email {
+			t.Fatalf("unexpected rider data: %v", u)
+		}
+
+		nonRider := app.get(fmt.Sprintf("/api/admin/riders/%d", customerUser.ID), session)
+		expectStatus(t, nonRider, http.StatusNotFound)
+		if nonRider.body["success"] != false || nonRider.body["message"] != "User is not a rider" {
+			t.Fatalf("unexpected non-rider error: %v", nonRider.body)
+		}
+	})
+
+	t.Run("deactivates rider, revokes tokens, and reactivates rider", func(t *testing.T) {
+		riderToken := app.bearerToken(riderA)
+
+		deact := app.post(fmt.Sprintf("/api/admin/riders/%d/deactivate", riderA.ID), session, nil)
+		expectStatus(t, deact, http.StatusOK)
+		if deact.body["success"] != true || deact.body["message"] != "Rider deactivated successfully" {
+			t.Fatalf("unexpected deactivate body: %v", deact.body)
+		}
+		if deact.body["data"].(map[string]any)["status"] != "inactive" {
+			t.Fatalf("expected inactive status, got %v", deact.body["data"])
+		}
+
+		if _, err := app.tokens.Resolve(ctx, riderToken); err == nil {
+			t.Fatal("expected rider token to be revoked on deactivate")
+		}
+
+		act := app.post(fmt.Sprintf("/api/admin/riders/%d/activate", riderA.ID), session, nil)
+		expectStatus(t, act, http.StatusOK)
+		if act.body["success"] != true || act.body["message"] != "Rider activated successfully" {
+			t.Fatalf("unexpected activate body: %v", act.body)
+		}
+		if act.body["data"].(map[string]any)["status"] != "active" {
+			t.Fatalf("expected active status, got %v", act.body["data"])
+		}
+	})
+
+	t.Run("updates rider delivery status and validates input", func(t *testing.T) {
+		upd := app.put(fmt.Sprintf("/api/admin/riders/%d/delivery-status", riderA.ID), session, map[string]any{
+			"delivery_status": "online",
+		})
+		expectStatus(t, upd, http.StatusOK)
+		if upd.body["success"] != true || upd.body["message"] != "Rider delivery status updated successfully" {
+			t.Fatalf("unexpected delivery status response: %v", upd.body)
+		}
+		if upd.body["data"].(map[string]any)["delivery_status"] != "online" {
+			t.Fatalf("expected delivery_status=online, got %v", upd.body["data"])
+		}
+
+		invalid := app.put(fmt.Sprintf("/api/admin/riders/%d/delivery-status", riderA.ID), session, map[string]any{
+			"delivery_status": "away",
+		})
+		expectStatus(t, invalid, http.StatusUnprocessableEntity)
+		expectFieldError(t, invalid, "delivery_status", "The selected delivery status is invalid.")
+
+		nonRider := app.put(fmt.Sprintf("/api/admin/riders/%d/delivery-status", customerUser.ID), session, map[string]any{
+			"delivery_status": "offline",
+		})
+		expectStatus(t, nonRider, http.StatusNotFound)
+		if nonRider.body["message"] != "User is not a rider" {
+			t.Fatalf("unexpected non-rider error: %v", nonRider.body)
+		}
+	})
+
+	t.Run("lists rider orders with eager-loaded relations and sorting", func(t *testing.T) {
+		var kitchenID, productID, order1ID, order2ID int64
+		if err := app.pool.QueryRow(ctx, `
+			INSERT INTO kitchens (user_id, name, slug, address, city, state)
+			VALUES ($1, 'Suya Spot', 'suya-spot', '8 Marina Rd', 'Lagos', 'Lagos')
+			RETURNING id`, kitchenOwner.ID,
+		).Scan(&kitchenID); err != nil {
+			t.Fatalf("seed kitchen: %v", err)
+		}
+		if err := app.pool.QueryRow(ctx, `
+			INSERT INTO products (kitchen_id, name, slug, price)
+			VALUES ($1, 'Beef Suya', 'beef-suya', 3000.00)
+			RETURNING id`, kitchenID,
+		).Scan(&productID); err != nil {
+			t.Fatalf("seed product: %v", err)
+		}
+		if err := app.pool.QueryRow(ctx, `
+			INSERT INTO orders (order_number, status, customer_id, kitchen_id, rider_id, subtotal, total_amount, order_placed_at, delivered_at)
+			VALUES ('ORD-R1', 'delivered', $1, $2, $3, 6000.00, 6500.00, NOW() - INTERVAL '3 hours', NOW() - INTERVAL '2 hours')
+			RETURNING id`, customerUser.ID, kitchenID, riderA.ID,
+		).Scan(&order1ID); err != nil {
+			t.Fatalf("seed order 1: %v", err)
+		}
+		if err := app.pool.QueryRow(ctx, `
+			INSERT INTO orders (order_number, status, customer_id, kitchen_id, rider_id, subtotal, total_amount, order_placed_at, delivered_at)
+			VALUES ('ORD-R2', 'delivered', $1, $2, $3, 3000.00, 3500.00, NOW() - INTERVAL '2 hours', NOW() - INTERVAL '1 hour')
+			RETURNING id`, customerUser.ID, kitchenID, riderA.ID,
+		).Scan(&order2ID); err != nil {
+			t.Fatalf("seed order 2: %v", err)
+		}
+		// Order assigned to another rider should not appear in riderA's orders.
+		if _, err := app.pool.Exec(ctx, `
+			INSERT INTO orders (order_number, status, customer_id, kitchen_id, rider_id, subtotal, total_amount, order_placed_at)
+			VALUES ('ORD-R3', 'pending', $1, $2, $3, 1500.00, 2000.00, NOW() - INTERVAL '30 minutes')`,
+			customerUser.ID, kitchenID, riderB.ID,
+		); err != nil {
+			t.Fatalf("seed order 3: %v", err)
+		}
+		if _, err := app.pool.Exec(ctx, `
+			INSERT INTO order_items (order_id, product_id, product_name, unit_price, quantity, total_price)
+			VALUES ($1, $2, 'Beef Suya', 3000.00, 2, 6000.00)`, order1ID, productID,
+		); err != nil {
+			t.Fatalf("seed order item: %v", err)
+		}
+		if _, err := app.pool.Exec(ctx, `
+			INSERT INTO order_delivery_infos (order_id, customer_name, customer_email, delivery_address, delivery_city, delivery_state)
+			VALUES ($1, 'Alice', 'alice@munchdash.com', '10 Allen Ave', 'Ikeja', 'Lagos')`, order1ID,
+		); err != nil {
+			t.Fatalf("seed delivery info: %v", err)
+		}
+		if _, err := app.pool.Exec(ctx, `
+			INSERT INTO order_payment_infos (order_id, payment_method, payment_status, delivery_fee)
+			VALUES ($1, 'card', 'paid', 500.00)`, order1ID,
+		); err != nil {
+			t.Fatalf("seed payment info: %v", err)
+		}
+
+		res := app.get(fmt.Sprintf("/api/admin/riders/%d/orders?page=1&per_page=15&sort=delivered_at:asc", riderA.ID), session)
+		expectStatus(t, res, http.StatusOK)
+
+		if res.body["total"] != float64(2) || res.body["per_page"] != float64(15) {
+			t.Fatalf("unexpected orders pagination: %v", res.body)
+		}
+		items := res.body["data"].([]any)
+		first := items[0].(map[string]any)
+		if first["order_number"] != "ORD-R1" || first["total_amount"] != "6500.00" {
+			t.Fatalf("unexpected first order: %v", first)
+		}
+		if first["kitchen"].(map[string]any)["slug"] != "suya-spot" {
+			t.Fatalf("expected kitchen relation, got %v", first["kitchen"])
+		}
+		if first["customer"].(map[string]any)["email"] != customerUser.Email {
+			t.Fatalf("expected customer relation, got %v", first["customer"])
+		}
+		orderItems := first["order_items"].([]any)
+		if len(orderItems) != 1 || orderItems[0].(map[string]any)["product"].(map[string]any)["price"] != "3000.00" {
+			t.Fatalf("expected order_items with product relation, got %v", orderItems)
+		}
+		if first["delivery_info"].(map[string]any)["delivery_city"] != "Ikeja" {
+			t.Fatalf("expected delivery_info relation, got %v", first["delivery_info"])
+		}
+		if first["payment_info"].(map[string]any)["payment_status"] != "paid" {
+			t.Fatalf("expected payment_info relation, got %v", first["payment_info"])
+		}
+
+		second := items[1].(map[string]any)
+		if second["order_number"] != "ORD-R2" || len(second["order_items"].([]any)) != 0 {
 			t.Fatalf("unexpected second order: %v", second)
 		}
 		_ = order2ID

@@ -23,6 +23,7 @@ type Handlers struct {
 	Auth      *AuthHandler
 	Users     *UserHandler
 	Customers *CustomerHandler
+	Riders    *RiderHandler
 }
 
 // RouteOptions configures the /api/admin route group.
@@ -77,6 +78,19 @@ func RegisterRoutes(r chi.Router, opts RouteOptions) {
 						r.Delete("/addresses/{addressId}", opts.Handlers.Customers.DestroyAddress)
 						r.Post("/activate", opts.Handlers.Customers.Activate)
 						r.Post("/deactivate", opts.Handlers.Customers.Deactivate)
+					})
+				})
+			}
+
+			if opts.Handlers.Riders != nil {
+				r.Route("/riders", func(r chi.Router) {
+					r.Get("/", opts.Handlers.Riders.List)
+					r.Route("/{id}", func(r chi.Router) {
+						r.Get("/", opts.Handlers.Riders.View)
+						r.Get("/orders", opts.Handlers.Riders.Orders)
+						r.Post("/activate", opts.Handlers.Riders.Activate)
+						r.Post("/deactivate", opts.Handlers.Riders.Deactivate)
+						r.Put("/delivery-status", opts.Handlers.Riders.UpdateDeliveryStatus)
 					})
 				})
 			}
