@@ -12,6 +12,7 @@ import (
 	"github.com/go-chi/httprate"
 
 	"github.com/munchdash/go-backend/internal/auth"
+	"github.com/munchdash/go-backend/internal/customer"
 	"github.com/munchdash/go-backend/internal/http/api"
 	"github.com/munchdash/go-backend/internal/user"
 )
@@ -26,6 +27,7 @@ type Options struct {
 	Tokens             *auth.TokenService
 	AuthHandler        *auth.Handler
 	UserHandler        *user.Handler
+	CustomerHandler    *customer.Handler
 	AuthCookie         auth.CookieConfig
 	CORSAllowedOrigins []string
 	APIRateLimit       int
@@ -90,6 +92,22 @@ func New(opts Options) (http.Handler, error) {
 							r.Get("/search", opts.UserHandler.AdminSearch)
 							r.Put("/{id}", opts.UserHandler.AdminUpdate)
 							r.Delete("/{id}", opts.UserHandler.AdminDestroy)
+						})
+					}
+
+					if opts.CustomerHandler != nil {
+						r.Route("/customers", func(r chi.Router) {
+							r.Get("/", opts.CustomerHandler.AdminList)
+							r.Route("/{id}", func(r chi.Router) {
+								r.Get("/", opts.CustomerHandler.AdminView)
+								r.Get("/orders", opts.CustomerHandler.AdminOrders)
+								r.Get("/addresses", opts.CustomerHandler.AdminAddresses)
+								r.Post("/addresses", opts.CustomerHandler.AdminStoreAddress)
+								r.Put("/addresses/{addressId}", opts.CustomerHandler.AdminUpdateAddress)
+								r.Delete("/addresses/{addressId}", opts.CustomerHandler.AdminDestroyAddress)
+								r.Post("/activate", opts.CustomerHandler.AdminActivate)
+								r.Post("/deactivate", opts.CustomerHandler.AdminDeactivate)
+							})
 						})
 					}
 				})

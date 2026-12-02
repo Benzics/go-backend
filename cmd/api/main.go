@@ -12,6 +12,7 @@ import (
 
 	"github.com/munchdash/go-backend/internal/auth"
 	"github.com/munchdash/go-backend/internal/config"
+	"github.com/munchdash/go-backend/internal/customer"
 	"github.com/munchdash/go-backend/internal/database"
 	"github.com/munchdash/go-backend/internal/http/router"
 	"github.com/munchdash/go-backend/internal/user"
@@ -44,6 +45,7 @@ func run() error {
 	defer pool.Close()
 
 	users := user.NewRepository(pool)
+	customers := customer.NewRepository(pool)
 	tokens := auth.NewTokenService(pool, cfg.TokenTTL)
 	throttle := auth.NewLoginThrottle(cfg.LoginMaxAttempts, cfg.LoginDecay)
 
@@ -80,12 +82,20 @@ func run() error {
 		return err
 	}
 
+	customerHandler, err := customer.NewHandler(customer.HandlerOptions{
+		Customers: customers,
+	})
+	if err != nil {
+		return err
+	}
+
 	handler, err := router.New(router.Options{
 		DB:                 pool,
 		Users:              users,
 		Tokens:             tokens,
 		AuthHandler:        authHandler,
 		UserHandler:        userHandler,
+		CustomerHandler:    customerHandler,
 		AuthCookie:         cookie,
 		CORSAllowedOrigins: cfg.CORSAllowedOrigins,
 		APIRateLimit:       cfg.APIRateLimit,
