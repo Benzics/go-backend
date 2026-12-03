@@ -23,6 +23,7 @@ import (
 	"github.com/munchdash/go-backend/internal/http/admin"
 	"github.com/munchdash/go-backend/internal/http/router"
 	"github.com/munchdash/go-backend/internal/kitchen"
+	"github.com/munchdash/go-backend/internal/order"
 	"github.com/munchdash/go-backend/internal/rider"
 	"github.com/munchdash/go-backend/internal/storage"
 	"github.com/munchdash/go-backend/internal/user"
@@ -69,6 +70,7 @@ func newTestApp(t *testing.T) *testApp {
 	customers := customer.NewRepository(pool)
 	riders := rider.NewRepository(pool)
 	kitchens := kitchen.NewRepository(pool)
+	orders := order.NewRepository(pool)
 	tokens := auth.NewTokenService(pool, time.Hour)
 	localStorage, err := storage.NewLocalStore(t.TempDir())
 	if err != nil {
@@ -119,6 +121,14 @@ func newTestApp(t *testing.T) *testApp {
 		t.Fatal(err)
 	}
 
+	orderHandler, err := admin.NewOrderHandler(admin.OrderHandlerOptions{
+		Orders:      orders,
+		CurrentUser: auth.UserFromContext,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	handler, err := router.New(router.Options{
 		DB:     pool,
 		Users:  users,
@@ -129,6 +139,7 @@ func newTestApp(t *testing.T) *testApp {
 			Customers: customerHandler,
 			Riders:    riderHandler,
 			Kitchens:  kitchenHandler,
+			Orders:    orderHandler,
 		},
 		Storage:            localStorage.HTTPHandler(),
 		AuthCookie:         cookie,
@@ -636,6 +647,13 @@ func TestAdminUsersRoutesMatchWithoutTrailingSlash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	orderHandler, err := admin.NewOrderHandler(admin.OrderHandlerOptions{
+		Orders:      order.NewRepository(nil),
+		CurrentUser: auth.UserFromContext,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	h, err := router.New(router.Options{
 		Admin: admin.Handlers{
@@ -644,6 +662,7 @@ func TestAdminUsersRoutesMatchWithoutTrailingSlash(t *testing.T) {
 			Customers: customerHandler,
 			Riders:    riderHandler,
 			Kitchens:  kitchenHandler,
+			Orders:    orderHandler,
 		},
 		Storage:            localStorage.HTTPHandler(),
 		AuthCookie:         auth.CookieConfig{Name: cookieName},
@@ -696,6 +715,13 @@ func TestAdminUsersRoutesMatchWithoutTrailingSlash(t *testing.T) {
 		{http.MethodPost, "/api/admin/products"},
 		{http.MethodPut, "/api/admin/kitchens/mama-put/products/jollof-rice"},
 		{http.MethodDelete, "/api/admin/kitchens/mama-put/products/jollof-rice"},
+		{http.MethodGet, "/api/admin/orders?page=1&per_page=15"},
+		{http.MethodGet, "/api/admin/orders/?page=1&per_page=15"},
+		{http.MethodGet, "/api/admin/orders/statistics"},
+		{http.MethodGet, "/api/admin/orders/status/pending?page=1&per_page=10"},
+		{http.MethodGet, "/api/admin/orders/1"},
+		{http.MethodPut, "/api/admin/orders/1/status"},
+		{http.MethodPut, "/api/admin/orders/1/rider"},
 	}
 
 	for _, tt := range tests {
@@ -1599,5 +1625,253 @@ func TestAdminKitchensMenusAndProductsEndpoints(t *testing.T) {
 		expectStatus(t, app.delete("/api/admin/kitchens/"+kitchenASlg+"/menus/main-dishes", session), http.StatusNoContent)
 		expectStatus(t, app.delete("/api/admin/kitchens/"+kitchenASlg, session), http.StatusNoContent)
 		expectStatus(t, app.get("/api/admin/kitchens/"+kitchenASlg, session), http.StatusNotFound)
+	})
+}
+
+func TestAdminOrders(t *testing.T) {
+	app := newTestApp(t)
+	ctx := context.Background()
+
+	adminUser := app.createUser("admin@munchdash.com", user.RoleAdmin, user.StatusActive)
+	customerA := app.createUser("customer-a@munchdash.com", user.RoleCustomer, user.StatusActive)
+	customerB := app.createUser("customer-b@munchdash.com", user.RoleCustomer, user.StatusActive)
+	kitchenOwner := app.createUser("owner@munchdash.com", user.RoleKitchen, user.StatusActive)
+	riderUser := app.createUser("rider@munchdash.com", user.RoleRider, user.StatusActive)
+	session := app.login(adminUser.Email)
+
+	// Give users phone numbers and distinct names so we can assert show/rider sync payloads.
+	if _, err := app.pool.Exec(ctx, `UPDATE users SET name = 'Ada Customer', phone = '08011111111' WHERE id = $1`, customerA.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.pool.Exec(ctx, `UPDATE users SET name = 'Chef Kemi', phone = '08022222222' WHERE id = $1`, kitchenOwner.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.pool.Exec(ctx, `UPDATE users SET name = 'Tunde Rider', phone = '08033333333' WHERE id = $1`, riderUser.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	var kitchenID int64
+	if err := app.pool.QueryRow(ctx, `
+		INSERT INTO kitchens (user_id, name, slug, address, city, state, is_active)
+		VALUES ($1, 'Jollof Palace', 'jollof-palace', '10 Marina Road', 'Lagos', 'Lagos', TRUE)
+		RETURNING id`, kitchenOwner.ID).Scan(&kitchenID); err != nil {
+		t.Fatal(err)
+	}
+
+	var productID int64
+	if err := app.pool.QueryRow(ctx, `
+		INSERT INTO products (kitchen_id, name, slug, price, image_1_url)
+		VALUES ($1, 'Smoky Jollof', 'smoky-jollof', 3500.00, 'storage/products/jollof.png')
+		RETURNING id`, kitchenID).Scan(&productID); err != nil {
+		t.Fatal(err)
+	}
+
+	var order1ID, order2ID, order3ID int64
+	if err := app.pool.QueryRow(ctx, `
+		INSERT INTO orders (order_number, status, customer_id, kitchen_id, rider_id, subtotal, total_amount, order_placed_at, is_urgent, is_scheduled, tracking_code)
+		VALUES ('ORD-1001', 'pending', $1, $2, NULL, 3500.00, 4000.00, '2026-11-10T10:00:00Z', TRUE, FALSE, 'TRK-AAA')
+		RETURNING id`, customerA.ID, kitchenID).Scan(&order1ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.pool.QueryRow(ctx, `
+		INSERT INTO orders (order_number, status, customer_id, kitchen_id, rider_id, subtotal, total_amount, order_placed_at, delivered_at, is_urgent, is_scheduled, tracking_code)
+		VALUES ('ORD-1002', 'delivered', $1, $2, $3, 7000.00, 8000.00, '2026-11-15T12:00:00Z', '2026-11-15T13:00:00Z', FALSE, TRUE, 'TRK-BBB')
+		RETURNING id`, customerB.ID, kitchenID, riderUser.ID).Scan(&order2ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.pool.QueryRow(ctx, `
+		INSERT INTO orders (order_number, status, customer_id, kitchen_id, rider_id, subtotal, total_amount, order_placed_at, delivered_at, is_urgent, is_scheduled, tracking_code)
+		VALUES ('ORD-1003', 'delivered', $1, $2, $3, 1800.00, 2000.00, '2026-11-20T14:00:00Z', '2026-11-20T15:00:00Z', FALSE, FALSE, 'TRK-CCC')
+		RETURNING id`, customerA.ID, kitchenID, riderUser.ID).Scan(&order3ID); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := app.pool.Exec(ctx, `
+		INSERT INTO order_items (order_id, product_id, product_name, unit_price, quantity, total_price)
+		VALUES ($1, $2, 'Smoky Jollof', 3500.00, 1, 3500.00)`, order1ID, productID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.pool.Exec(ctx, `
+		INSERT INTO order_delivery_infos (order_id, customer_name, customer_email, delivery_address, delivery_city, delivery_state, is_urgent)
+		VALUES ($1, 'Ada Customer', $2, '12 Broad St', 'Lagos', 'Lagos', TRUE)`, order1ID, customerA.Email); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.pool.Exec(ctx, `
+		INSERT INTO order_payment_infos (order_id, payment_method, payment_status, delivery_fee, service_fee, tax_amount, discount_amount)
+		VALUES ($1, 'card', 'paid', 500.00, 0.00, 0.00, 0.00)`, order1ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.pool.Exec(ctx, `
+		INSERT INTO order_ratings (order_id, rating_type, rating, feedback, rated_by)
+		VALUES ($1, 'kitchen', 5, 'Delicious!', $2)`, order1ID, customerA.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("requires admin auth across order endpoints", func(t *testing.T) {
+		expectStatus(t, app.get("/api/admin/orders", ""), http.StatusUnauthorized)
+		expectStatus(t, app.get("/api/admin/orders/statistics", ""), http.StatusUnauthorized)
+		expectStatus(t, app.get("/api/admin/orders/status/pending", ""), http.StatusUnauthorized)
+		expectStatus(t, app.get(fmt.Sprintf("/api/admin/orders/%d", order1ID), ""), http.StatusUnauthorized)
+		expectStatus(t, app.put(fmt.Sprintf("/api/admin/orders/%d/status", order1ID), "", map[string]any{"status": "confirmed"}), http.StatusUnauthorized)
+		expectStatus(t, app.put(fmt.Sprintf("/api/admin/orders/%d/rider", order1ID), "", map[string]any{"rider_id": riderUser.ID}), http.StatusUnauthorized)
+
+		customerToken := app.bearerToken(customerA)
+		expectStatus(t, app.do(request{method: http.MethodGet, path: "/api/admin/orders", bearer: customerToken}), http.StatusForbidden)
+	})
+
+	t.Run("lists orders with filters, search, sorting, and summary relations", func(t *testing.T) {
+		res := app.get("/api/admin/orders?page=1&per_page=10&sort=total_amount:asc", session)
+		expectStatus(t, res, http.StatusOK)
+		if res.body["total"] != float64(3) {
+			t.Fatalf("total = %v, want 3", res.body["total"])
+		}
+		items := res.body["data"].([]any)
+		if items[0].(map[string]any)["order_number"] != "ORD-1003" {
+			t.Fatalf("expected ORD-1003 first when sorting total_amount:asc, got %v", items[0])
+		}
+
+		// Filter by urgent + date range + search by customer name.
+		filtered := app.get("/api/admin/orders?is_urgent=true&date_from=2026-11-01&date_to=2026-11-12&search=Ada", session)
+		expectStatus(t, filtered, http.StatusOK)
+		if filtered.body["total"] != float64(1) {
+			t.Fatalf("filtered total = %v, want 1", filtered.body["total"])
+		}
+		first := filtered.body["data"].([]any)[0].(map[string]any)
+		if first["order_number"] != "ORD-1001" {
+			t.Fatalf("unexpected filtered order: %v", first)
+		}
+		// Index ratings serialize rated_by as user id (not expanded object).
+		ratings := first["ratings"].([]any)
+		if len(ratings) != 1 || ratings[0].(map[string]any)["rated_by"] != float64(customerA.ID) {
+			t.Fatalf("unexpected index ratings: %v", ratings)
+		}
+	})
+
+	t.Run("shows single order with detail relations including rated_by user", func(t *testing.T) {
+		res := app.get(fmt.Sprintf("/api/admin/orders/%d", order1ID), session)
+		expectStatus(t, res, http.StatusOK)
+		if res.body["success"] != true || res.body["message"] != "Order retrieved successfully" {
+			t.Fatalf("unexpected envelope: %v", res.body)
+		}
+		data := res.body["data"].(map[string]any)
+		if data["customer"].(map[string]any)["phone"] != "08011111111" {
+			t.Fatalf("expected customer phone on show: %v", data["customer"])
+		}
+		if data["kitchen"].(map[string]any)["address"] != "10 Marina Road" {
+			t.Fatalf("expected kitchen address on show: %v", data["kitchen"])
+		}
+		prod := data["order_items"].([]any)[0].(map[string]any)["product"].(map[string]any)
+		if prod["image_1_url"] != "storage/products/jollof.png" {
+			t.Fatalf("expected product image_1_url on show: %v", prod)
+		}
+		ratedBy := data["ratings"].([]any)[0].(map[string]any)["rated_by"].(map[string]any)
+		if ratedBy["name"] != "Ada Customer" || ratedBy["phone"] != "08011111111" {
+			t.Fatalf("expected expanded rated_by user on show: %v", ratedBy)
+		}
+	})
+
+	t.Run("returns order statistics", func(t *testing.T) {
+		res := app.get("/api/admin/orders/statistics", session)
+		expectStatus(t, res, http.StatusOK)
+		if res.body["success"] != true || res.body["message"] != "Order statistics retrieved successfully" {
+			t.Fatalf("unexpected envelope: %v", res.body)
+		}
+		stats := res.body["data"].(map[string]any)
+		if stats["total_orders"] != float64(3) ||
+			stats["pending_orders"] != float64(1) ||
+			stats["delivered_orders"] != float64(2) ||
+			stats["urgent_orders"] != float64(1) ||
+			stats["scheduled_orders"] != float64(1) ||
+			stats["total_revenue"] != "10000.00" ||
+			stats["average_order_value"] != "5000.00" {
+			t.Fatalf("unexpected statistics: %v", stats)
+		}
+	})
+
+	t.Run("lists orders by status and rejects invalid status", func(t *testing.T) {
+		res := app.get("/api/admin/orders/status/delivered?search=TRK-BBB", session)
+		expectStatus(t, res, http.StatusOK)
+		if res.body["total"] != float64(1) {
+			t.Fatalf("byStatus total = %v, want 1", res.body["total"])
+		}
+		first := res.body["data"].([]any)[0].(map[string]any)
+		if _, hasRatings := first["ratings"]; hasRatings {
+			t.Fatalf("byStatus should omit ratings relation, got %v", first["ratings"])
+		}
+
+		bad := app.get("/api/admin/orders/status/shipped", session)
+		expectStatus(t, bad, http.StatusUnprocessableEntity)
+		if bad.body["success"] != false || bad.body["message"] != "Invalid status" {
+			t.Fatalf("unexpected invalid status body: %v", bad.body)
+		}
+	})
+
+	t.Run("enforces status transitions and records audit log", func(t *testing.T) {
+		// Disallowed transition: pending -> delivered.
+		bad := app.put(fmt.Sprintf("/api/admin/orders/%d/status", order1ID), session, map[string]any{"status": "delivered"})
+		expectStatus(t, bad, http.StatusUnprocessableEntity)
+		if bad.body["success"] != false || bad.body["message"] != "Cannot transition from pending to delivered" {
+			t.Fatalf("unexpected disallowed transition body: %v", bad.body)
+		}
+
+		// Allowed transition: pending -> confirmed.
+		okRes := app.put(fmt.Sprintf("/api/admin/orders/%d/status", order1ID), session, map[string]any{
+			"status": "confirmed",
+			"notes":  "Verified with kitchen",
+		})
+		expectStatus(t, okRes, http.StatusOK)
+		if okRes.body["success"] != true || okRes.body["message"] != "Order status updated from pending to confirmed" {
+			t.Fatalf("unexpected status update body: %v", okRes.body)
+		}
+		if okRes.body["data"].(map[string]any)["status"] != "confirmed" {
+			t.Fatalf("unexpected updated status: %v", okRes.body["data"])
+		}
+
+		var auditCount int
+		if err := app.pool.QueryRow(ctx, `SELECT COUNT(*) FROM audits WHERE auditable_type = $1 AND auditable_id = $2`, order.ModelType, order1ID).Scan(&auditCount); err != nil {
+			t.Fatal(err)
+		}
+		if auditCount != 1 {
+			t.Fatalf("auditCount = %d, want 1", auditCount)
+		}
+	})
+
+	t.Run("assigns regular rider, supports kitchen owner self-delivery, and unassigns rider", func(t *testing.T) {
+		// Rejects non-rider customer.
+		nonRider := app.put(fmt.Sprintf("/api/admin/orders/%d/rider", order1ID), session, map[string]any{"rider_id": customerA.ID})
+		expectStatus(t, nonRider, http.StatusUnprocessableEntity)
+		if nonRider.body["success"] != false || nonRider.body["message"] != "User is not a rider" {
+			t.Fatalf("unexpected non-rider body: %v", nonRider.body)
+		}
+
+		// Rejects non-existent user id.
+		missing := app.put(fmt.Sprintf("/api/admin/orders/%d/rider", order1ID), session, map[string]any{"rider_id": 99999})
+		expectStatus(t, missing, http.StatusUnprocessableEntity)
+		expectFieldError(t, missing, "rider_id", "The selected rider id is invalid.")
+
+		// Assigns regular rider and syncs delivery info with rider's name and phone.
+		assigned := app.put(fmt.Sprintf("/api/admin/orders/%d/rider", order1ID), session, map[string]any{"rider_id": riderUser.ID})
+		expectStatus(t, assigned, http.StatusOK)
+		deliv := assigned.body["data"].(map[string]any)["delivery_info"].(map[string]any)
+		if deliv["rider_name"] != "Tunde Rider" || deliv["rider_phone"] != "08033333333" {
+			t.Fatalf("expected delivery_info synced to rider, got %v", deliv)
+		}
+
+		// Assigns kitchen owner for self-delivery -> delivery_info.rider_name uses kitchen name.
+		selfDelivery := app.put(fmt.Sprintf("/api/admin/orders/%d/rider", order1ID), session, map[string]any{"rider_id": kitchenOwner.ID})
+		expectStatus(t, selfDelivery, http.StatusOK)
+		deliv = selfDelivery.body["data"].(map[string]any)["delivery_info"].(map[string]any)
+		if deliv["rider_name"] != "Jollof Palace" || deliv["rider_phone"] != "08022222222" {
+			t.Fatalf("expected delivery_info synced to kitchen name for self-delivery, got %v", deliv)
+		}
+
+		// Unassigns rider with null -> clears rider_id and delivery_info rider fields.
+		unassigned := app.put(fmt.Sprintf("/api/admin/orders/%d/rider", order1ID), session, map[string]any{"rider_id": nil})
+		expectStatus(t, unassigned, http.StatusOK)
+		data := unassigned.body["data"].(map[string]any)
+		deliv = data["delivery_info"].(map[string]any)
+		if data["rider_id"] != nil || data["rider"] != nil || deliv["rider_name"] != nil || deliv["rider_phone"] != nil {
+			t.Fatalf("expected rider unassigned and delivery_info cleared, got data=%v deliv=%v", data, deliv)
+		}
 	})
 }

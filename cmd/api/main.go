@@ -17,6 +17,7 @@ import (
 	"github.com/munchdash/go-backend/internal/http/admin"
 	"github.com/munchdash/go-backend/internal/http/router"
 	"github.com/munchdash/go-backend/internal/kitchen"
+	"github.com/munchdash/go-backend/internal/order"
 	"github.com/munchdash/go-backend/internal/rider"
 	"github.com/munchdash/go-backend/internal/storage"
 	"github.com/munchdash/go-backend/internal/user"
@@ -52,6 +53,7 @@ func run() error {
 	customers := customer.NewRepository(pool)
 	riders := rider.NewRepository(pool)
 	kitchens := kitchen.NewRepository(pool)
+	orders := order.NewRepository(pool)
 	tokens := auth.NewTokenService(pool, cfg.TokenTTL)
 	throttle := auth.NewLoginThrottle(cfg.LoginMaxAttempts, cfg.LoginDecay)
 
@@ -116,6 +118,14 @@ func run() error {
 		return err
 	}
 
+	adminOrderHandler, err := admin.NewOrderHandler(admin.OrderHandlerOptions{
+		Orders:      orders,
+		CurrentUser: auth.UserFromContext,
+	})
+	if err != nil {
+		return err
+	}
+
 	handler, err := router.New(router.Options{
 		DB:     pool,
 		Users:  users,
@@ -126,6 +136,7 @@ func run() error {
 			Customers: adminCustomerHandler,
 			Riders:    adminRiderHandler,
 			Kitchens:  adminKitchenHandler,
+			Orders:    adminOrderHandler,
 		},
 		Storage:            localStorage.HTTPHandler(),
 		AuthCookie:         cookie,

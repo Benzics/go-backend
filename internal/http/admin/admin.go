@@ -25,6 +25,7 @@ type Handlers struct {
 	Customers *CustomerHandler
 	Riders    *RiderHandler
 	Kitchens  *KitchenHandler
+	Orders    *OrderHandler
 }
 
 // RouteOptions configures the /api/admin route group.
@@ -124,6 +125,19 @@ func RegisterRoutes(r chi.Router, opts RouteOptions) {
 				})
 
 				r.Post("/products", opts.Handlers.Kitchens.StoreProduct)
+			}
+
+			if opts.Handlers.Orders != nil {
+				r.Route("/orders", func(r chi.Router) {
+					r.Get("/", opts.Handlers.Orders.List)
+					r.Get("/statistics", opts.Handlers.Orders.Statistics)
+					r.Get("/status/{status}", opts.Handlers.Orders.ByStatus)
+					r.Route("/{id}", func(r chi.Router) {
+						r.Get("/", opts.Handlers.Orders.Show)
+						r.Put("/status", opts.Handlers.Orders.UpdateStatus)
+						r.Put("/rider", opts.Handlers.Orders.AssignRider)
+					})
+				})
 			}
 		})
 	})
