@@ -20,12 +20,13 @@ const (
 
 // Handlers groups all admin HTTP controllers.
 type Handlers struct {
-	Auth      *AuthHandler
-	Users     *UserHandler
-	Customers *CustomerHandler
-	Riders    *RiderHandler
-	Kitchens  *KitchenHandler
-	Orders    *OrderHandler
+	Auth         *AuthHandler
+	Users        *UserHandler
+	Customers    *CustomerHandler
+	Riders       *RiderHandler
+	Kitchens     *KitchenHandler
+	Orders       *OrderHandler
+	Transactions *TransactionHandler
 }
 
 // RouteOptions configures the /api/admin route group.
@@ -137,6 +138,13 @@ func RegisterRoutes(r chi.Router, opts RouteOptions) {
 						r.Put("/status", opts.Handlers.Orders.UpdateStatus)
 						r.Put("/rider", opts.Handlers.Orders.AssignRider)
 					})
+				})
+			}
+
+			if opts.Handlers.Transactions != nil {
+				r.Route("/transactions", func(r chi.Router) {
+					r.Get("/", opts.Handlers.Transactions.List)
+					r.Get("/{uuid}", opts.Handlers.Transactions.Show)
 				})
 			}
 		})

@@ -26,6 +26,7 @@ import (
 	"github.com/munchdash/go-backend/internal/order"
 	"github.com/munchdash/go-backend/internal/rider"
 	"github.com/munchdash/go-backend/internal/storage"
+	"github.com/munchdash/go-backend/internal/transaction"
 	"github.com/munchdash/go-backend/internal/user"
 )
 
@@ -62,7 +63,7 @@ func newTestApp(t *testing.T) *testApp {
 	}
 	t.Cleanup(pool.Close)
 
-	if _, err := pool.Exec(ctx, `TRUNCATE users, personal_access_tokens, audits RESTART IDENTITY CASCADE`); err != nil {
+	if _, err := pool.Exec(ctx, `TRUNCATE users, personal_access_tokens, audits, transactions RESTART IDENTITY CASCADE`); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
 
@@ -71,6 +72,7 @@ func newTestApp(t *testing.T) *testApp {
 	riders := rider.NewRepository(pool)
 	kitchens := kitchen.NewRepository(pool)
 	orders := order.NewRepository(pool)
+	transactions := transaction.NewRepository(pool)
 	tokens := auth.NewTokenService(pool, time.Hour)
 	localStorage, err := storage.NewLocalStore(t.TempDir())
 	if err != nil {
@@ -129,17 +131,25 @@ func newTestApp(t *testing.T) *testApp {
 		t.Fatal(err)
 	}
 
+	transactionHandler, err := admin.NewTransactionHandler(admin.TransactionHandlerOptions{
+		Transactions: transactions,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	handler, err := router.New(router.Options{
 		DB:     pool,
 		Users:  users,
 		Tokens: tokens,
 		Admin: admin.Handlers{
-			Auth:      authHandler,
-			Users:     userHandler,
-			Customers: customerHandler,
-			Riders:    riderHandler,
-			Kitchens:  kitchenHandler,
-			Orders:    orderHandler,
+			Auth:         authHandler,
+			Users:        userHandler,
+			Customers:    customerHandler,
+			Riders:       riderHandler,
+			Kitchens:     kitchenHandler,
+			Orders:       orderHandler,
+			Transactions: transactionHandler,
 		},
 		Storage:            localStorage.HTTPHandler(),
 		AuthCookie:         cookie,
@@ -654,15 +664,22 @@ func TestAdminUsersRoutesMatchWithoutTrailingSlash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	transactionHandler, err := admin.NewTransactionHandler(admin.TransactionHandlerOptions{
+		Transactions: transaction.NewRepository(nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	h, err := router.New(router.Options{
 		Admin: admin.Handlers{
-			Auth:      authHandler,
-			Users:     userHandler,
-			Customers: customerHandler,
-			Riders:    riderHandler,
-			Kitchens:  kitchenHandler,
-			Orders:    orderHandler,
+			Auth:         authHandler,
+			Users:        userHandler,
+			Customers:    customerHandler,
+			Riders:       riderHandler,
+			Kitchens:     kitchenHandler,
+			Orders:       orderHandler,
+			Transactions: transactionHandler,
 		},
 		Storage:            localStorage.HTTPHandler(),
 		AuthCookie:         auth.CookieConfig{Name: cookieName},
@@ -722,6 +739,9 @@ func TestAdminUsersRoutesMatchWithoutTrailingSlash(t *testing.T) {
 		{http.MethodGet, "/api/admin/orders/1"},
 		{http.MethodPut, "/api/admin/orders/1/status"},
 		{http.MethodPut, "/api/admin/orders/1/rider"},
+		{http.MethodGet, "/api/admin/transactions?page=1&per_page=15"},
+		{http.MethodGet, "/api/admin/transactions/?page=1&per_page=15"},
+		{http.MethodGet, "/api/admin/transactions/550e8400-e29b-41d4-a716-446655440000"},
 	}
 
 	for _, tt := range tests {
@@ -1872,6 +1892,144 @@ func TestAdminOrders(t *testing.T) {
 		deliv = data["delivery_info"].(map[string]any)
 		if data["rider_id"] != nil || data["rider"] != nil || deliv["rider_name"] != nil || deliv["rider_phone"] != nil {
 			t.Fatalf("expected rider unassigned and delivery_info cleared, got data=%v deliv=%v", data, deliv)
+		}
+	})
+}
+
+func TestAdminTransactions(t *testing.T) {
+	app := newTestApp(t)
+	ctx := context.Background()
+
+	adminUser := app.createUser("admin@munchdash.com", user.RoleAdmin, user.StatusActive)
+	customerA := app.createUser("customer-a@munchdash.com", user.RoleCustomer, user.StatusActive)
+	kitchenOwner := app.createUser("owner@munchdash.com", user.RoleKitchen, user.StatusActive)
+	riderUser := app.createUser("rider@munchdash.com", user.RoleRider, user.StatusActive)
+	session := app.login(adminUser.Email)
+
+	if _, err := app.pool.Exec(ctx, `UPDATE users SET name = 'Ada Customer', phone = '08011111111' WHERE id = $1`, customerA.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.pool.Exec(ctx, `UPDATE users SET name = 'Tunde Rider', phone = '08033333333' WHERE id = $1`, riderUser.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	var kitchenID int64
+	if err := app.pool.QueryRow(ctx, `
+		INSERT INTO kitchens (user_id, name, slug, address, city, state, is_active)
+		VALUES ($1, 'Jollof Palace', 'jollof-palace', '10 Marina Road', 'Lagos', 'Lagos', TRUE)
+		RETURNING id`, kitchenOwner.ID).Scan(&kitchenID); err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		tx1UUID     = "11111111-1111-4111-8111-111111111111"
+		tx2UUID     = "22222222-2222-4222-8222-222222222222"
+		deletedUUID = "33333333-3333-4333-8333-333333333333"
+	)
+
+	if _, err := app.pool.Exec(ctx, `
+		INSERT INTO transactions (
+			uuid, reference_type, reference_id, customer_id, kitchen_id, rider_id,
+			type, direction, status, payment_provider, payment_method, provider_reference,
+			provider_payload, amount, fee_amount, tax_amount, tip_amount, discount_amount,
+			net_amount, currency, initiated_at, processed_at, metadata
+		) VALUES
+		(
+			$1, 'App\Models\Order', 101, $3, $4, $5,
+			'charge', 'credit', 'settled', 'paystack', 'card', 'PSK-REF-001',
+			'{"channel":"card"}'::jsonb, 4500.00, 100.00, 50.00, 200.00, 0.00,
+			4550.00, 'NGN', '2026-11-10T10:00:00Z', '2026-11-10T10:05:00Z', '{"source":"checkout"}'::jsonb
+		),
+		(
+			$2, 'App\Models\PayoutBatch', 202, NULL, $4, NULL,
+			'payout', 'debit', 'pending', 'flutterwave', 'bank_transfer', 'FLW-REF-002',
+			NULL, 12000.00, 0.00, 0.00, 0.00, 0.00,
+			12000.00, 'NGN', '2026-11-15T12:00:00Z', NULL, NULL
+		)`,
+		tx1UUID, tx2UUID, customerA.ID, kitchenID, riderUser.ID,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.pool.Exec(ctx, `
+		INSERT INTO transactions (
+			uuid, type, direction, status, amount, net_amount, currency, initiated_at, deleted_at
+		) VALUES (
+			$1, 'refund', 'debit', 'refunded', 500.00, 500.00, 'NGN', '2026-11-20T09:00:00Z', NOW()
+		)`,
+		deletedUUID,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("requires admin auth across transaction endpoints", func(t *testing.T) {
+		expectStatus(t, app.get("/api/admin/transactions", ""), http.StatusUnauthorized)
+		expectStatus(t, app.get("/api/admin/transactions/"+tx1UUID, ""), http.StatusUnauthorized)
+
+		customerToken := app.bearerToken(customerA)
+		expectStatus(t, app.do(request{method: http.MethodGet, path: "/api/admin/transactions", bearer: customerToken}), http.StatusForbidden)
+	})
+
+	t.Run("lists non-deleted transactions with filtering, search, sorting, and relations", func(t *testing.T) {
+		res := app.get("/api/admin/transactions?sort=amount:asc", session)
+		expectStatus(t, res, http.StatusOK)
+		if res.body["total"] != float64(2) {
+			t.Fatalf("total = %v, want 2 (soft-deleted must be excluded)", res.body["total"])
+		}
+		items := res.body["data"].([]any)
+		first := items[0].(map[string]any)
+		if first["uuid"] != tx1UUID || first["amount"] != "4500.00" || first["net_amount"] != "4550.00" {
+			t.Fatalf("unexpected first transaction: %v", first)
+		}
+		if first["customer"].(map[string]any)["phone"] != "08011111111" {
+			t.Fatalf("expected customer relation with phone: %v", first["customer"])
+		}
+		if first["kitchen"].(map[string]any)["slug"] != "jollof-palace" {
+			t.Fatalf("expected kitchen relation with slug: %v", first["kitchen"])
+		}
+		if first["rider"].(map[string]any)["phone"] != "08033333333" {
+			t.Fatalf("expected rider relation with phone: %v", first["rider"])
+		}
+
+		// Filter by status, provider, amount range, date range, processed range, and search.
+		filtered := app.get(fmt.Sprintf(
+			"/api/admin/transactions?status=settled&type=charge&direction=credit&payment_provider=paystack&payment_method=card&currency=NGN&customer_id=%d&kitchen_id=%d&rider_id=%d&reference_id=101&date_from=2026-11-01&date_to=2026-11-12&processed_from=2026-11-10&processed_to=2026-11-10&min_amount=4000&max_amount=5000&search=PSK-REF",
+			customerA.ID, kitchenID, riderUser.ID,
+		), session)
+		expectStatus(t, filtered, http.StatusOK)
+		if filtered.body["total"] != float64(1) {
+			t.Fatalf("filtered total = %v, want 1", filtered.body["total"])
+		}
+	})
+
+	t.Run("shows single transaction by UUID and returns 404 for soft-deleted or invalid UUID", func(t *testing.T) {
+		res := app.get("/api/admin/transactions/"+tx1UUID, session)
+		expectStatus(t, res, http.StatusOK)
+		if res.body["success"] != true || res.body["message"] != "Transaction retrieved successfully" {
+			t.Fatalf("unexpected envelope: %v", res.body)
+		}
+		data := res.body["data"].(map[string]any)
+		if data["uuid"] != tx1UUID {
+			t.Fatalf("uuid = %v, want %s", data["uuid"], tx1UUID)
+		}
+		if payload := data["provider_payload"].(map[string]any); payload["channel"] != "card" {
+			t.Fatalf("unexpected provider_payload: %v", payload)
+		}
+		if meta := data["metadata"].(map[string]any); meta["source"] != "checkout" {
+			t.Fatalf("unexpected metadata: %v", meta)
+		}
+
+		// Soft-deleted returns 404.
+		deleted := app.get("/api/admin/transactions/"+deletedUUID, session)
+		expectStatus(t, deleted, http.StatusNotFound)
+		if deleted.body["success"] != false || deleted.body["message"] != "Transaction not found" {
+			t.Fatalf("unexpected 404 body: %v", deleted.body)
+		}
+
+		// Invalid UUID returns 404.
+		invalid := app.get("/api/admin/transactions/not-a-uuid", session)
+		expectStatus(t, invalid, http.StatusNotFound)
+		if invalid.body["success"] != false || invalid.body["message"] != "Transaction not found" {
+			t.Fatalf("unexpected invalid uuid body: %v", invalid.body)
 		}
 	})
 }

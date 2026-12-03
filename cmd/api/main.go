@@ -20,6 +20,7 @@ import (
 	"github.com/munchdash/go-backend/internal/order"
 	"github.com/munchdash/go-backend/internal/rider"
 	"github.com/munchdash/go-backend/internal/storage"
+	"github.com/munchdash/go-backend/internal/transaction"
 	"github.com/munchdash/go-backend/internal/user"
 )
 
@@ -54,6 +55,7 @@ func run() error {
 	riders := rider.NewRepository(pool)
 	kitchens := kitchen.NewRepository(pool)
 	orders := order.NewRepository(pool)
+	transactions := transaction.NewRepository(pool)
 	tokens := auth.NewTokenService(pool, cfg.TokenTTL)
 	throttle := auth.NewLoginThrottle(cfg.LoginMaxAttempts, cfg.LoginDecay)
 
@@ -126,17 +128,25 @@ func run() error {
 		return err
 	}
 
+	adminTransactionHandler, err := admin.NewTransactionHandler(admin.TransactionHandlerOptions{
+		Transactions: transactions,
+	})
+	if err != nil {
+		return err
+	}
+
 	handler, err := router.New(router.Options{
 		DB:     pool,
 		Users:  users,
 		Tokens: tokens,
 		Admin: admin.Handlers{
-			Auth:      adminAuthHandler,
-			Users:     adminUserHandler,
-			Customers: adminCustomerHandler,
-			Riders:    adminRiderHandler,
-			Kitchens:  adminKitchenHandler,
-			Orders:    adminOrderHandler,
+			Auth:         adminAuthHandler,
+			Users:        adminUserHandler,
+			Customers:    adminCustomerHandler,
+			Riders:       adminRiderHandler,
+			Kitchens:     adminKitchenHandler,
+			Orders:       adminOrderHandler,
+			Transactions: adminTransactionHandler,
 		},
 		Storage:            localStorage.HTTPHandler(),
 		AuthCookie:         cookie,
