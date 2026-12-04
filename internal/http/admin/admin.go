@@ -27,6 +27,7 @@ type Handlers struct {
 	Kitchens     *KitchenHandler
 	Orders       *OrderHandler
 	Transactions *TransactionHandler
+	Settings     *SettingHandler
 }
 
 // RouteOptions configures the /api/admin route group.
@@ -145,6 +146,13 @@ func RegisterRoutes(r chi.Router, opts RouteOptions) {
 				r.Route("/transactions", func(r chi.Router) {
 					r.Get("/", opts.Handlers.Transactions.List)
 					r.Get("/{uuid}", opts.Handlers.Transactions.Show)
+				})
+			}
+
+			if opts.Handlers.Settings != nil {
+				r.Route("/settings", func(r chi.Router) {
+					r.Get("/", opts.Handlers.Settings.Index)
+					r.Put("/", opts.Handlers.Settings.Update)
 				})
 			}
 		})

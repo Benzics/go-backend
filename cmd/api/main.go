@@ -16,9 +16,11 @@ import (
 	"github.com/munchdash/go-backend/internal/database"
 	"github.com/munchdash/go-backend/internal/http/admin"
 	"github.com/munchdash/go-backend/internal/http/router"
+	"github.com/munchdash/go-backend/internal/http/vendors"
 	"github.com/munchdash/go-backend/internal/kitchen"
 	"github.com/munchdash/go-backend/internal/order"
 	"github.com/munchdash/go-backend/internal/rider"
+	"github.com/munchdash/go-backend/internal/setting"
 	"github.com/munchdash/go-backend/internal/storage"
 	"github.com/munchdash/go-backend/internal/transaction"
 	"github.com/munchdash/go-backend/internal/user"
@@ -56,6 +58,7 @@ func run() error {
 	kitchens := kitchen.NewRepository(pool)
 	orders := order.NewRepository(pool)
 	transactions := transaction.NewRepository(pool)
+	settings := setting.NewCachedStore(setting.NewRepository(pool), setting.AppConfigCacheTTL)
 	tokens := auth.NewTokenService(pool, cfg.TokenTTL)
 	throttle := auth.NewLoginThrottle(cfg.LoginMaxAttempts, cfg.LoginDecay)
 
@@ -135,10 +138,37 @@ func run() error {
 		return err
 	}
 
+	adminSettingHandler, err := admin.NewSettingHandler(admin.SettingHandlerOptions{
+		Settings: settings,
+	})
+	if err != nil {
+		return err
+	}
+
+	vendorThrottle := auth.NewLoginThrottle(cfg.LoginMaxAttempts, cfg.LoginDecay)
+	vendorAuthHandler, err := vendors.NewAuthHandler(vendors.AuthHandlerOptions{
+		Users:      users,
+		Kitchens:   kitchens,
+		Tokens:     tokens,
+		Throttle:   vendorThrottle,
+		BcryptCost: cfg.BcryptCost,
+	})
+	if err != nil {
+		return err
+	}
+
+	vendorAppConfigHandler, err := vendors.NewAppConfigHandler(vendors.AppConfigHandlerOptions{
+		Config: settings,
+	})
+	if err != nil {
+		return err
+	}
+
 	handler, err := router.New(router.Options{
-		DB:     pool,
-		Users:  users,
-		Tokens: tokens,
+		DB:        pool,
+		Users:     users,
+		Tokens:    tokens,
+		AppConfig: settings,
 		Admin: admin.Handlers{
 			Auth:         adminAuthHandler,
 			Users:        adminUserHandler,
@@ -147,6 +177,11 @@ func run() error {
 			Kitchens:     adminKitchenHandler,
 			Orders:       adminOrderHandler,
 			Transactions: adminTransactionHandler,
+			Settings:     adminSettingHandler,
+		},
+		Vendors: vendors.Handlers{
+			Auth:      vendorAuthHandler,
+			AppConfig: vendorAppConfigHandler,
 		},
 		Storage:            localStorage.HTTPHandler(),
 		AuthCookie:         cookie,

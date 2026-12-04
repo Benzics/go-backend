@@ -158,6 +158,93 @@ func (r *Repository) FindBySlug(ctx context.Context, slug string) (*Kitchen, err
 	return k, nil
 }
 
+type RegisterVendorParams struct {
+	Name         string
+	KitchenName  string
+	Email        string
+	PasswordHash string
+}
+
+// RegisterVendor atomically creates a kitchen user account and its initial kitchen record.
+func (r *Repository) RegisterVendor(ctx context.Context, params RegisterVendorParams, audit AuditMetadata) (*user.User, *Kitchen, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("begin register vendor tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var u user.User
+	err = tx.QueryRow(ctx, `
+		INSERT INTO users (name, email, password, role, status)
+		VALUES ($1, $2, $3, $4, $5)
+		RETURNING id, name, email, phone, email_verified_at, password, role, status,
+		          delivery_status, onboarding_complete, remember_token, created_at, updated_at`,
+		params.Name, params.Email, params.PasswordHash, user.RoleKitchen, user.StatusActive,
+	).Scan(
+		&u.ID, &u.Name, &u.Email, &u.Phone, &u.EmailVerifiedAt, &u.Password, &u.Role, &u.Status,
+		&u.DeliveryStatus, &u.OnboardingComplete, &u.RememberToken, &u.CreatedAt, &u.UpdatedAt,
+	)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == uniqueViolation {
+			return nil, nil, user.ErrEmailTaken
+		}
+		return nil, nil, fmt.Errorf("register vendor user: %w", err)
+	}
+
+	var k *Kitchen
+	baseSlug := Slugify(params.KitchenName)
+	for attempt := 0; attempt < 5; attempt++ {
+		slug, err := nextKitchenSlug(ctx, tx, baseSlug)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		sp, err := tx.Begin(ctx)
+		if err != nil {
+			return nil, nil, fmt.Errorf("begin kitchen slug savepoint: %w", err)
+		}
+
+		k, err = scanKitchen(sp.QueryRow(ctx, `
+			INSERT INTO kitchens (user_id, name, slug, address, is_active)
+			VALUES ($1, $2, $3, '', TRUE)
+			RETURNING `+kitchenReturningColumns,
+			u.ID, params.KitchenName, slug,
+		))
+		if err != nil {
+			_ = sp.Rollback(ctx)
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == uniqueViolation {
+				continue
+			}
+			return nil, nil, fmt.Errorf("register vendor kitchen: %w", err)
+		}
+
+		if err := sp.Commit(ctx); err != nil {
+			return nil, nil, fmt.Errorf("commit kitchen slug savepoint: %w", err)
+		}
+		break
+	}
+	if k == nil {
+		return nil, nil, fmt.Errorf("register vendor kitchen: could not allocate unique slug")
+	}
+
+	if audit.UserID == nil {
+		uid := u.ID
+		audit.UserID = &uid
+	}
+	if err := insertAudit(ctx, tx, "created", k.ID, map[string]any{}, kitchenAuditSnapshot(k), audit); err != nil {
+		return nil, nil, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, nil, fmt.Errorf("commit register vendor tx: %w", err)
+	}
+
+	k.User = &u
+	return &u, k, nil
+}
+
 type CreateParams struct {
 	UserID       int64
 	Name         string

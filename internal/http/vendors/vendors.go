@@ -1,0 +1,53 @@
+package vendors
+
+import (
+	"github.com/go-chi/chi/v5"
+
+	"github.com/munchdash/go-backend/internal/auth"
+	"github.com/munchdash/go-backend/internal/user"
+)
+
+// Handlers groups all vendor HTTP controllers.
+type Handlers struct {
+	Auth      *AuthHandler
+	AppConfig *AppConfigHandler
+}
+
+// RouteOptions configures the /api/vendor route group.
+type RouteOptions struct {
+	Users      *user.Repository
+	Tokens     *auth.TokenService
+	AuthCookie auth.CookieConfig
+	Handlers   Handlers
+}
+
+// RegisterRoutes mounts all vendor endpoints onto the given sub-router.
+func RegisterRoutes(r chi.Router, opts RouteOptions) {
+	if opts.Handlers.Auth != nil {
+		r.Post("/register", opts.Handlers.Auth.Register)
+		r.Post("/login", opts.Handlers.Auth.Login)
+	}
+
+	r.Group(func(r chi.Router) {
+		r.Use(auth.Authenticate(opts.Tokens, opts.Users, opts.AuthCookie))
+
+		// Any authenticated user may log out, so a deactivated vendor can still revoke their token.
+		if opts.Handlers.Auth != nil {
+			r.Post("/logout", opts.Handlers.Auth.Logout)
+		}
+
+		r.Group(func(r chi.Router) {
+			r.Use(auth.RequireRole(user.RoleKitchen))
+
+			if opts.Handlers.Auth != nil {
+				r.Get("/user", opts.Handlers.Auth.CurrentUser)
+			}
+
+			if opts.Handlers.AppConfig != nil {
+				r.Route("/app-config", func(r chi.Router) {
+					r.Get("/", opts.Handlers.AppConfig.Show)
+				})
+			}
+		})
+	})
+}

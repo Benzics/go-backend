@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -22,9 +23,11 @@ import (
 	"github.com/munchdash/go-backend/internal/database"
 	"github.com/munchdash/go-backend/internal/http/admin"
 	"github.com/munchdash/go-backend/internal/http/router"
+	"github.com/munchdash/go-backend/internal/http/vendors"
 	"github.com/munchdash/go-backend/internal/kitchen"
 	"github.com/munchdash/go-backend/internal/order"
 	"github.com/munchdash/go-backend/internal/rider"
+	"github.com/munchdash/go-backend/internal/setting"
 	"github.com/munchdash/go-backend/internal/storage"
 	"github.com/munchdash/go-backend/internal/transaction"
 	"github.com/munchdash/go-backend/internal/user"
@@ -63,7 +66,7 @@ func newTestApp(t *testing.T) *testApp {
 	}
 	t.Cleanup(pool.Close)
 
-	if _, err := pool.Exec(ctx, `TRUNCATE users, personal_access_tokens, audits, transactions RESTART IDENTITY CASCADE`); err != nil {
+	if _, err := pool.Exec(ctx, `TRUNCATE users, personal_access_tokens, audits, transactions, settings RESTART IDENTITY CASCADE`); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
 
@@ -73,6 +76,7 @@ func newTestApp(t *testing.T) *testApp {
 	kitchens := kitchen.NewRepository(pool)
 	orders := order.NewRepository(pool)
 	transactions := transaction.NewRepository(pool)
+	settings := setting.NewCachedStore(setting.NewRepository(pool), setting.AppConfigCacheTTL)
 	tokens := auth.NewTokenService(pool, time.Hour)
 	localStorage, err := storage.NewLocalStore(t.TempDir())
 	if err != nil {
@@ -138,10 +142,36 @@ func newTestApp(t *testing.T) *testApp {
 		t.Fatal(err)
 	}
 
+	settingHandler, err := admin.NewSettingHandler(admin.SettingHandlerOptions{
+		Settings: settings,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vendorAuthHandler, err := vendors.NewAuthHandler(vendors.AuthHandlerOptions{
+		Users:      users,
+		Kitchens:   kitchens,
+		Tokens:     tokens,
+		Throttle:   auth.NewLoginThrottle(5, time.Minute),
+		BcryptCost: bcrypt.MinCost,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vendorAppConfigHandler, err := vendors.NewAppConfigHandler(vendors.AppConfigHandlerOptions{
+		Config: settings,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	handler, err := router.New(router.Options{
-		DB:     pool,
-		Users:  users,
-		Tokens: tokens,
+		DB:        pool,
+		Users:     users,
+		Tokens:    tokens,
+		AppConfig: settings,
 		Admin: admin.Handlers{
 			Auth:         authHandler,
 			Users:        userHandler,
@@ -150,6 +180,11 @@ func newTestApp(t *testing.T) *testApp {
 			Kitchens:     kitchenHandler,
 			Orders:       orderHandler,
 			Transactions: transactionHandler,
+			Settings:     settingHandler,
+		},
+		Vendors: vendors.Handlers{
+			Auth:      vendorAuthHandler,
+			AppConfig: vendorAppConfigHandler,
 		},
 		Storage:            localStorage.HTTPHandler(),
 		AuthCookie:         cookie,
@@ -670,8 +705,36 @@ func TestAdminUsersRoutesMatchWithoutTrailingSlash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	settingHandler, err := admin.NewSettingHandler(admin.SettingHandlerOptions{
+		Settings: setting.NewRepository(nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vendorAuthHandler, err := vendors.NewAuthHandler(vendors.AuthHandlerOptions{
+		Users:      user.NewRepository(nil),
+		Kitchens:   kitchen.NewRepository(nil),
+		Tokens:     auth.NewTokenService(nil, time.Hour),
+		Throttle:   auth.NewLoginThrottle(5, time.Minute),
+		BcryptCost: bcrypt.MinCost,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appConfigProvider := fakeAppConfigProvider{
+		fn: func(_ context.Context) (map[string]string, error) {
+			return map[string]string{"currency": "NGN"}, nil
+		},
+	}
+	vendorAppConfigHandler, err := vendors.NewAppConfigHandler(vendors.AppConfigHandlerOptions{
+		Config: appConfigProvider,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	h, err := router.New(router.Options{
+		AppConfig: appConfigProvider,
 		Admin: admin.Handlers{
 			Auth:         authHandler,
 			Users:        userHandler,
@@ -680,6 +743,11 @@ func TestAdminUsersRoutesMatchWithoutTrailingSlash(t *testing.T) {
 			Kitchens:     kitchenHandler,
 			Orders:       orderHandler,
 			Transactions: transactionHandler,
+			Settings:     settingHandler,
+		},
+		Vendors: vendors.Handlers{
+			Auth:      vendorAuthHandler,
+			AppConfig: vendorAppConfigHandler,
 		},
 		Storage:            localStorage.HTTPHandler(),
 		AuthCookie:         auth.CookieConfig{Name: cookieName},
@@ -742,6 +810,14 @@ func TestAdminUsersRoutesMatchWithoutTrailingSlash(t *testing.T) {
 		{http.MethodGet, "/api/admin/transactions?page=1&per_page=15"},
 		{http.MethodGet, "/api/admin/transactions/?page=1&per_page=15"},
 		{http.MethodGet, "/api/admin/transactions/550e8400-e29b-41d4-a716-446655440000"},
+		{http.MethodGet, "/api/admin/settings"},
+		{http.MethodGet, "/api/admin/settings/"},
+		{http.MethodPut, "/api/admin/settings"},
+		{http.MethodPut, "/api/admin/settings/"},
+		{http.MethodGet, "/api/vendor/user"},
+		{http.MethodPost, "/api/vendor/logout"},
+		{http.MethodGet, "/api/vendor/app-config"},
+		{http.MethodGet, "/api/vendor/app-config/"},
 	}
 
 	for _, tt := range tests {
@@ -763,6 +839,62 @@ func TestAdminUsersRoutesMatchWithoutTrailingSlash(t *testing.T) {
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusNotFound {
 			t.Fatalf("status = %d, want 404, body = %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("public app-config route matches with and without trailing slash", func(t *testing.T) {
+		for _, target := range []string{"/api/app-config", "/api/app-config/"} {
+			req := httptest.NewRequest(http.MethodGet, target, nil)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s status = %d, want 200, body = %s", target, rec.Code, rec.Body.String())
+			}
+
+			var cfg map[string]string
+			if err := json.Unmarshal(rec.Body.Bytes(), &cfg); err != nil {
+				t.Fatalf("GET %s invalid JSON: %v", target, err)
+			}
+			if cfg["currency"] != "NGN" {
+				t.Fatalf("GET %s body = %v, want currency=NGN", target, cfg)
+			}
+		}
+	})
+
+	t.Run("public app-config returns 500 without leaking internal error", func(t *testing.T) {
+		errRouter, err := router.New(router.Options{
+			AppConfig: fakeAppConfigProvider{
+				fn: func(_ context.Context) (map[string]string, error) {
+					return nil, errors.New("secret db failure")
+				},
+			},
+			CORSAllowedOrigins: []string{frontendOrigin},
+			RequestTimeout:     5 * time.Second,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "/api/app-config", nil)
+		rec := httptest.NewRecorder()
+		errRouter.ServeHTTP(rec, req)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500, body = %s", rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), "secret db failure") {
+			t.Fatalf("internal error leaked: %s", rec.Body.String())
+		}
+	})
+
+	t.Run("public vendor auth routes match and validate payload", func(t *testing.T) {
+		for _, target := range []string{"/api/vendor/register", "/api/vendor/login"} {
+			req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(`{}`))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnprocessableEntity {
+				t.Fatalf("POST %s status = %d, want 422, body = %s", target, rec.Code, rec.Body.String())
+			}
 		}
 	})
 
@@ -2031,5 +2163,289 @@ func TestAdminTransactions(t *testing.T) {
 		if invalid.body["success"] != false || invalid.body["message"] != "Transaction not found" {
 			t.Fatalf("unexpected invalid uuid body: %v", invalid.body)
 		}
+	})
+}
+
+func TestAdminSettings(t *testing.T) {
+	app := newTestApp(t)
+	ctx := context.Background()
+
+	adminUser := app.createUser("admin@munchdash.com", user.RoleAdmin, user.StatusActive)
+	customerA := app.createUser("customer-a@munchdash.com", user.RoleCustomer, user.StatusActive)
+	session := app.login(adminUser.Email)
+
+	t.Run("requires admin auth across settings endpoints", func(t *testing.T) {
+		expectStatus(t, app.get("/api/admin/settings", ""), http.StatusUnauthorized)
+		expectStatus(t, app.put("/api/admin/settings", "", map[string]string{"currency": "USD"}), http.StatusUnauthorized)
+
+		customerToken := app.bearerToken(customerA)
+		expectStatus(t, app.do(request{method: http.MethodGet, path: "/api/admin/settings", bearer: customerToken}), http.StatusForbidden)
+		expectStatus(t, app.do(request{method: http.MethodPut, path: "/api/admin/settings", bearer: customerToken, body: map[string]string{"currency": "USD"}}), http.StatusForbidden)
+	})
+
+	t.Run("retrieves empty settings, inserts currency, and updates existing currency while preserving other keys", func(t *testing.T) {
+		empty := app.get("/api/admin/settings", session)
+		expectStatus(t, empty, http.StatusOK)
+		if empty.body["success"] != true || empty.body["message"] != "Settings retrieved successfully" {
+			t.Fatalf("unexpected envelope: %v", empty.body)
+		}
+		if data, ok := empty.body["data"].(map[string]any); !ok || len(data) != 0 {
+			t.Fatalf("expected empty object data, got %#v", empty.body["data"])
+		}
+
+		// Seed another setting key to ensure PUT preserves unrelated keys.
+		if _, err := app.pool.Exec(ctx, `INSERT INTO settings (key, value) VALUES ('support_email', 'help@munchdash.com')`); err != nil {
+			t.Fatal(err)
+		}
+
+		// Create currency setting via upsert.
+		created := app.put("/api/admin/settings", session, map[string]string{"currency": "USD"})
+		expectStatus(t, created, http.StatusOK)
+		if created.body["success"] != true || created.body["message"] != "Settings updated successfully" {
+			t.Fatalf("unexpected update envelope: %v", created.body)
+		}
+		data := created.body["data"].(map[string]any)
+		if data["currency"] != "USD" || data["support_email"] != "help@munchdash.com" {
+			t.Fatalf("unexpected settings after create: %v", data)
+		}
+
+		// Update existing currency setting via upsert.
+		updated := app.put("/api/admin/settings", session, map[string]string{"currency": "NGN"})
+		expectStatus(t, updated, http.StatusOK)
+		data = updated.body["data"].(map[string]any)
+		if data["currency"] != "NGN" || data["support_email"] != "help@munchdash.com" {
+			t.Fatalf("unexpected settings after update: %v", data)
+		}
+
+		// Verify GET reflects updated state.
+		fetched := app.get("/api/admin/settings", session)
+		expectStatus(t, fetched, http.StatusOK)
+		data = fetched.body["data"].(map[string]any)
+		if data["currency"] != "NGN" || data["support_email"] != "help@munchdash.com" {
+			t.Fatalf("unexpected settings on fetch: %v", data)
+		}
+	})
+
+	t.Run("rejects missing and invalid currency with Laravel custom validation messages", func(t *testing.T) {
+		missing := app.put("/api/admin/settings", session, map[string]any{})
+		expectStatus(t, missing, http.StatusUnprocessableEntity)
+		expectFieldError(t, missing, "currency", "Currency is required.")
+
+		invalid := app.put("/api/admin/settings", session, map[string]string{"currency": "EUR"})
+		expectStatus(t, invalid, http.StatusUnprocessableEntity)
+		expectFieldError(t, invalid, "currency", "Currency must be either NGN or USD.")
+	})
+}
+
+func TestVendorAuthFlow(t *testing.T) {
+	app := newTestApp(t)
+	ctx := context.Background()
+
+	t.Run("registers vendor with kitchen, fetches current user, logs in, and logs out", func(t *testing.T) {
+		regRes := app.do(request{
+			method: http.MethodPost,
+			path:   "/api/vendor/register",
+			body: map[string]string{
+				"name":                  "Mama Put",
+				"kitchen_name":          "Mama Put Kitchen",
+				"email":                 "MamaPut@Example.com",
+				"password":              testPassword,
+				"password_confirmation": testPassword,
+				"device_name":           "Apple iPhone 15",
+			},
+		})
+		expectStatus(t, regRes, http.StatusOK)
+
+		token, _ := regRes.body["token"].(string)
+		if _, _, ok := auth.ParsePlainTextToken(token); !ok {
+			t.Fatalf("expected valid bearer token, got %q", token)
+		}
+
+		// Kitchen row should have been created atomically with unique slug and audit log.
+		var kitchenName, slug, address string
+		var isActive bool
+		err := app.pool.QueryRow(ctx, `
+			SELECT k.name, k.slug, k.address, k.is_active
+			FROM kitchens k
+			JOIN users u ON u.id = k.user_id
+			WHERE u.email = $1`,
+			"mamaput@example.com",
+		).Scan(&kitchenName, &slug, &address, &isActive)
+		if err != nil {
+			t.Fatalf("expected kitchen for registered vendor: %v", err)
+		}
+		if kitchenName != "Mama Put Kitchen" || slug != "mama-put-kitchen" || address != "" || !isActive {
+			t.Fatalf("unexpected kitchen row: name=%q slug=%q address=%q active=%v", kitchenName, slug, address, isActive)
+		}
+
+		// Second vendor with identical kitchen name gets a unique slug suffix.
+		reg2 := app.do(request{
+			method: http.MethodPost,
+			path:   "/api/vendor/register",
+			body: map[string]string{
+				"name":                  "Second Chef",
+				"kitchen_name":          "Mama Put Kitchen",
+				"email":                 "mamaput2@example.com",
+				"password":              testPassword,
+				"password_confirmation": testPassword,
+				"device_name":           "Pixel 8",
+			},
+		})
+		expectStatus(t, reg2, http.StatusOK)
+
+		var slug2 string
+		if err := app.pool.QueryRow(ctx, `
+			SELECT k.slug FROM kitchens k JOIN users u ON u.id = k.user_id WHERE u.email = $1`,
+			"mamaput2@example.com",
+		).Scan(&slug2); err != nil {
+			t.Fatal(err)
+		}
+		if slug2 != "mama-put-kitchen-2" {
+			t.Fatalf("second kitchen slug = %q, want mama-put-kitchen-2", slug2)
+		}
+
+		// Duplicate email returns 422.
+		dupRes := app.do(request{
+			method: http.MethodPost,
+			path:   "/api/vendor/register",
+			body: map[string]string{
+				"name":                  "Duplicate",
+				"kitchen_name":          "Other Kitchen",
+				"email":                 "mamaput@example.com",
+				"password":              testPassword,
+				"password_confirmation": testPassword,
+			},
+		})
+		expectStatus(t, dupRes, http.StatusUnprocessableEntity)
+		expectFieldError(t, dupRes, "email", "The email has already been taken.")
+
+		// GET /api/vendor/user returns the authenticated kitchen user.
+		meRes := app.do(request{method: http.MethodGet, path: "/api/vendor/user", bearer: token})
+		expectStatus(t, meRes, http.StatusOK)
+		if meRes.body["email"] != "mamaput@example.com" || meRes.body["role"] != "kitchen" || meRes.body["onboarding_complete"] != false {
+			t.Fatalf("unexpected /api/vendor/user payload: %v", meRes.body)
+		}
+
+		// POST /api/vendor/login returns a fresh token + user.
+		loginRes := app.do(request{
+			method: http.MethodPost,
+			path:   "/api/vendor/login",
+			body: map[string]any{
+				"email":       "mamaput@example.com",
+				"password":    testPassword,
+				"remember":    true,
+				"device_name": "Apple iPhone 15",
+			},
+		})
+		expectStatus(t, loginRes, http.StatusOK)
+		loginToken, _ := loginRes.body["token"].(string)
+		if _, _, ok := auth.ParsePlainTextToken(loginToken); !ok {
+			t.Fatalf("expected valid login token, got %q", loginToken)
+		}
+
+		// POST /api/vendor/logout revokes only the current bearer token.
+		logoutRes := app.do(request{method: http.MethodPost, path: "/api/vendor/logout", bearer: loginToken})
+		expectStatus(t, logoutRes, http.StatusNoContent)
+
+		expectStatus(t, app.do(request{method: http.MethodGet, path: "/api/vendor/user", bearer: loginToken}), http.StatusUnauthorized)
+		expectStatus(t, app.do(request{method: http.MethodGet, path: "/api/vendor/user", bearer: token}), http.StatusOK)
+	})
+
+	t.Run("enforces vendor role and active status on login and user endpoints", func(t *testing.T) {
+		customerUser := app.createUser("cust-vendor-test@example.com", user.RoleCustomer, user.StatusActive)
+		inactiveVendor := app.createUser("inactive-vendor@example.com", user.RoleKitchen, user.StatusInactive)
+
+		nonVendorLogin := app.do(request{
+			method: http.MethodPost,
+			path:   "/api/vendor/login",
+			body:   map[string]string{"email": customerUser.Email, "password": testPassword, "device_name": "Test"},
+		})
+		expectStatus(t, nonVendorLogin, http.StatusUnprocessableEntity)
+		expectFieldError(t, nonVendorLogin, "email", "You do not have access to the vendor system.")
+
+		inactiveLogin := app.do(request{
+			method: http.MethodPost,
+			path:   "/api/vendor/login",
+			body:   map[string]string{"email": inactiveVendor.Email, "password": testPassword, "device_name": "Test"},
+		})
+		expectStatus(t, inactiveLogin, http.StatusUnprocessableEntity)
+		expectFieldError(t, inactiveLogin, "email", "Your account has been deactivated. Please contact support.")
+
+		expectStatus(t, app.do(request{method: http.MethodGet, path: "/api/vendor/user", bearer: app.bearerToken(customerUser)}), http.StatusForbidden)
+		expectStatus(t, app.do(request{method: http.MethodGet, path: "/api/vendor/user", bearer: app.bearerToken(inactiveVendor)}), http.StatusForbidden)
+	})
+}
+
+type fakeAppConfigProvider struct {
+	fn func(ctx context.Context) (map[string]string, error)
+}
+
+func (f fakeAppConfigProvider) AppConfig(ctx context.Context) (map[string]string, error) {
+	return f.fn(ctx)
+}
+
+func TestAppConfigEndpoints(t *testing.T) {
+	app := newTestApp(t)
+	ctx := context.Background()
+
+	adminUser := app.createUser("admin-cfg@munchdash.com", user.RoleAdmin, user.StatusActive)
+	vendorUser := app.createUser("vendor-cfg@munchdash.com", user.RoleKitchen, user.StatusActive)
+	inactiveVendor := app.createUser("inactive-vendor-cfg@munchdash.com", user.RoleKitchen, user.StatusInactive)
+	customerUser := app.createUser("customer-cfg@munchdash.com", user.RoleCustomer, user.StatusActive)
+
+	adminSession := app.login(adminUser.Email)
+	vendorToken := app.bearerToken(vendorUser)
+
+	t.Run("returns empty object when no settings exist", func(t *testing.T) {
+		res := app.do(request{method: http.MethodGet, path: "/api/app-config"})
+		expectStatus(t, res, http.StatusOK)
+		if got := strings.TrimSpace(string(res.rawBody)); got != "{}" {
+			t.Fatalf("body = %q, want {}", got)
+		}
+	})
+
+	t.Run("returns flat key-value map on public and vendor routes and invalidates cache on admin update", func(t *testing.T) {
+		if _, err := app.pool.Exec(ctx, `INSERT INTO settings (key, value) VALUES ('support_email', 'help@munchdash.com')`); err != nil {
+			t.Fatal(err)
+		}
+
+		// Updating via admin PUT both upserts currency and invalidates the app_config cache.
+		expectStatus(t, app.put("/api/admin/settings", adminSession, map[string]string{"currency": "NGN"}), http.StatusOK)
+
+		publicRes := app.do(request{method: http.MethodGet, path: "/api/app-config"})
+		expectStatus(t, publicRes, http.StatusOK)
+		if publicRes.body["currency"] != "NGN" || publicRes.body["support_email"] != "help@munchdash.com" {
+			t.Fatalf("unexpected public /api/app-config body: %v", publicRes.body)
+		}
+		if _, hasEnvelope := publicRes.body["data"]; hasEnvelope {
+			t.Fatalf("/api/app-config must return a flat key-value map, not an envelope: %v", publicRes.body)
+		}
+
+		vendorRes := app.do(request{method: http.MethodGet, path: "/api/vendor/app-config", bearer: vendorToken})
+		expectStatus(t, vendorRes, http.StatusOK)
+		if vendorRes.body["currency"] != "NGN" || vendorRes.body["support_email"] != "help@munchdash.com" {
+			t.Fatalf("unexpected /api/vendor/app-config body: %v", vendorRes.body)
+		}
+
+		// Subsequent admin update invalidates cache immediately.
+		expectStatus(t, app.put("/api/admin/settings", adminSession, map[string]string{"currency": "USD"}), http.StatusOK)
+
+		updatedPublic := app.do(request{method: http.MethodGet, path: "/api/app-config"})
+		expectStatus(t, updatedPublic, http.StatusOK)
+		if updatedPublic.body["currency"] != "USD" || updatedPublic.body["support_email"] != "help@munchdash.com" {
+			t.Fatalf("expected updated public /api/app-config after admin PUT, got %v", updatedPublic.body)
+		}
+
+		updatedVendor := app.do(request{method: http.MethodGet, path: "/api/vendor/app-config", bearer: vendorToken})
+		expectStatus(t, updatedVendor, http.StatusOK)
+		if updatedVendor.body["currency"] != "USD" || updatedVendor.body["support_email"] != "help@munchdash.com" {
+			t.Fatalf("expected updated /api/vendor/app-config after admin PUT, got %v", updatedVendor.body)
+		}
+	})
+
+	t.Run("enforces kitchen auth on /api/vendor/app-config", func(t *testing.T) {
+		expectStatus(t, app.do(request{method: http.MethodGet, path: "/api/vendor/app-config"}), http.StatusUnauthorized)
+		expectStatus(t, app.do(request{method: http.MethodGet, path: "/api/vendor/app-config", bearer: app.bearerToken(customerUser)}), http.StatusForbidden)
+		expectStatus(t, app.do(request{method: http.MethodGet, path: "/api/vendor/app-config", bearer: app.bearerToken(inactiveVendor)}), http.StatusForbidden)
 	})
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/munchdash/go-backend/internal/auth"
 	"github.com/munchdash/go-backend/internal/http/admin"
 	"github.com/munchdash/go-backend/internal/http/api"
+	"github.com/munchdash/go-backend/internal/http/vendors"
 	"github.com/munchdash/go-backend/internal/user"
 )
 
@@ -21,11 +22,17 @@ type Pinger interface {
 	Ping(ctx context.Context) error
 }
 
+type AppConfigProvider interface {
+	AppConfig(ctx context.Context) (map[string]string, error)
+}
+
 type Options struct {
 	DB                 Pinger
 	Users              *user.Repository
 	Tokens             *auth.TokenService
+	AppConfig          AppConfigProvider
 	Admin              admin.Handlers
+	Vendors            vendors.Handlers
 	Storage            http.Handler
 	AuthCookie         auth.CookieConfig
 	CORSAllowedOrigins []string
@@ -69,6 +76,18 @@ func New(opts Options) (http.Handler, error) {
 	}
 
 	r.Route("/api", func(r chi.Router) {
+		if opts.AppConfig != nil {
+			r.Group(func(r chi.Router) {
+				if opts.APIRateLimit > 0 {
+					r.Use(httprate.LimitByIP(opts.APIRateLimit, time.Minute))
+				}
+
+				r.Route("/app-config", func(r chi.Router) {
+					r.Get("/", appConfig(opts.AppConfig))
+				})
+			})
+		}
+
 		r.Route("/admin", func(r chi.Router) {
 			if opts.Storage != nil {
 				r.Handle("/storage/*", http.StripPrefix("/api/admin", opts.Storage))
@@ -84,6 +103,21 @@ func New(opts Options) (http.Handler, error) {
 					Tokens:     opts.Tokens,
 					AuthCookie: opts.AuthCookie,
 					Handlers:   opts.Admin,
+				})
+			})
+		})
+
+		r.Route("/vendor", func(r chi.Router) {
+			r.Group(func(r chi.Router) {
+				if opts.APIRateLimit > 0 {
+					r.Use(httprate.LimitByIP(opts.APIRateLimit, time.Minute))
+				}
+
+				vendors.RegisterRoutes(r, vendors.RouteOptions{
+					Users:      opts.Users,
+					Tokens:     opts.Tokens,
+					AuthCookie: opts.AuthCookie,
+					Handlers:   opts.Vendors,
 				})
 			})
 		})
@@ -120,5 +154,20 @@ func health(db Pinger) http.HandlerFunc {
 		}
 
 		api.JSON(w, http.StatusOK, map[string]string{"status": "ok", "database": "up"})
+	}
+}
+
+func appConfig(provider AppConfigProvider) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		cfg, err := provider.AppConfig(r.Context())
+		if err != nil {
+			api.Error(w, r, err)
+			return
+		}
+		if cfg == nil {
+			cfg = map[string]string{}
+		}
+
+		api.JSON(w, http.StatusOK, cfg)
 	}
 }
