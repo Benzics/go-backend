@@ -63,6 +63,7 @@ func run() error {
 	settings := setting.NewCachedStore(setting.NewRepository(pool), setting.AppConfigCacheTTL)
 	tokens := auth.NewTokenService(pool, cfg.TokenTTL)
 	passwordResets := auth.NewPasswordResetService(pool)
+	emailVerifications := auth.NewEmailVerificationService(pool)
 	throttle := auth.NewLoginThrottle(cfg.LoginMaxAttempts, cfg.LoginDecay)
 
 	var mailer mail.Sender
@@ -180,6 +181,15 @@ func run() error {
 		return err
 	}
 
+	vendorEmailVerificationHandler, err := vendors.NewEmailVerificationHandler(vendors.EmailVerificationHandlerOptions{
+		Users:         users,
+		Verifications: emailVerifications,
+		Mailer:        mailer,
+	})
+	if err != nil {
+		return err
+	}
+
 	vendorAppConfigHandler, err := vendors.NewAppConfigHandler(vendors.AppConfigHandlerOptions{
 		Config: settings,
 	})
@@ -203,9 +213,10 @@ func run() error {
 			Settings:     adminSettingHandler,
 		},
 		Vendors: vendors.Handlers{
-			Auth:          vendorAuthHandler,
-			PasswordReset: vendorPasswordResetHandler,
-			AppConfig:     vendorAppConfigHandler,
+			Auth:              vendorAuthHandler,
+			PasswordReset:     vendorPasswordResetHandler,
+			EmailVerification: vendorEmailVerificationHandler,
+			AppConfig:         vendorAppConfigHandler,
 		},
 		Storage:            localStorage.HTTPHandler(),
 		AuthCookie:         cookie,

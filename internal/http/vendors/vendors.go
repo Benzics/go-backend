@@ -9,9 +9,10 @@ import (
 
 // Handlers groups all vendor HTTP controllers.
 type Handlers struct {
-	Auth          *AuthHandler
-	PasswordReset *PasswordResetHandler
-	AppConfig     *AppConfigHandler
+	Auth              *AuthHandler
+	PasswordReset     *PasswordResetHandler
+	EmailVerification *EmailVerificationHandler
+	AppConfig         *AppConfigHandler
 }
 
 // RouteOptions configures the /api/vendor route group.
@@ -47,6 +48,11 @@ func RegisterRoutes(r chi.Router, opts RouteOptions) {
 
 			if opts.Handlers.Auth != nil {
 				r.Get("/user", opts.Handlers.Auth.CurrentUser)
+			}
+
+			if opts.Handlers.EmailVerification != nil {
+				r.Post("/email/verification-code", opts.Handlers.EmailVerification.SendCode)
+				r.Post("/email/verify", opts.Handlers.EmailVerification.Verify)
 			}
 
 			if opts.Handlers.AppConfig != nil {

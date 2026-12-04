@@ -50,6 +50,10 @@ func (u *User) IsActive() bool {
 	return u.Status == StatusActive
 }
 
+func (u *User) IsEmailVerified() bool {
+	return u.EmailVerifiedAt != nil
+}
+
 func (u *User) CanAccessSystem() bool {
 	return u.IsActive()
 }

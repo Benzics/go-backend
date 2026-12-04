@@ -242,6 +242,25 @@ func (r *Repository) UpdatePassword(ctx context.Context, id int64, passwordHash,
 	return nil
 }
 
+func (r *Repository) MarkEmailVerified(ctx context.Context, id int64) (*User, error) {
+	u, err := scan(r.db.QueryRow(ctx, `
+		UPDATE users
+		SET email_verified_at = COALESCE(email_verified_at, NOW()),
+		    updated_at = NOW()
+		WHERE id = $1
+		RETURNING `+columns,
+		id,
+	))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("mark email verified: %w", err)
+	}
+
+	return u, nil
+}
+
 func (r *Repository) Delete(ctx context.Context, id int64) error {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {

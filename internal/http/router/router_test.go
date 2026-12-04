@@ -104,6 +104,7 @@ func newTestApp(t *testing.T) *testApp {
 	settings := setting.NewCachedStore(setting.NewRepository(pool), setting.AppConfigCacheTTL)
 	tokens := auth.NewTokenService(pool, time.Hour)
 	passwordResets := auth.NewPasswordResetService(pool)
+	emailVerifications := auth.NewEmailVerificationService(pool)
 	mailer := &recordingMailer{}
 	localStorage, err := storage.NewLocalStore(t.TempDir())
 	if err != nil {
@@ -197,6 +198,15 @@ func newTestApp(t *testing.T) *testApp {
 		t.Fatal(err)
 	}
 
+	vendorEmailVerificationHandler, err := vendors.NewEmailVerificationHandler(vendors.EmailVerificationHandlerOptions{
+		Users:         users,
+		Verifications: emailVerifications,
+		Mailer:        mailer,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	vendorAppConfigHandler, err := vendors.NewAppConfigHandler(vendors.AppConfigHandlerOptions{
 		Config: settings,
 	})
@@ -220,9 +230,10 @@ func newTestApp(t *testing.T) *testApp {
 			Settings:     settingHandler,
 		},
 		Vendors: vendors.Handlers{
-			Auth:          vendorAuthHandler,
-			PasswordReset: vendorPasswordResetHandler,
-			AppConfig:     vendorAppConfigHandler,
+			Auth:              vendorAuthHandler,
+			PasswordReset:     vendorPasswordResetHandler,
+			EmailVerification: vendorEmailVerificationHandler,
+			AppConfig:         vendorAppConfigHandler,
 		},
 		Storage:            localStorage.HTTPHandler(),
 		AuthCookie:         cookie,
@@ -768,6 +779,14 @@ func TestAdminUsersRoutesMatchWithoutTrailingSlash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	vendorEmailVerificationHandler, err := vendors.NewEmailVerificationHandler(vendors.EmailVerificationHandlerOptions{
+		Users:         user.NewRepository(nil),
+		Verifications: auth.NewEmailVerificationService(nil),
+		Mailer:        &recordingMailer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	appConfigProvider := fakeAppConfigProvider{
 		fn: func(_ context.Context) (map[string]string, error) {
 			return map[string]string{"currency": "NGN"}, nil
@@ -793,9 +812,10 @@ func TestAdminUsersRoutesMatchWithoutTrailingSlash(t *testing.T) {
 			Settings:     settingHandler,
 		},
 		Vendors: vendors.Handlers{
-			Auth:          vendorAuthHandler,
-			PasswordReset: vendorPasswordResetHandler,
-			AppConfig:     vendorAppConfigHandler,
+			Auth:              vendorAuthHandler,
+			PasswordReset:     vendorPasswordResetHandler,
+			EmailVerification: vendorEmailVerificationHandler,
+			AppConfig:         vendorAppConfigHandler,
 		},
 		Storage:            localStorage.HTTPHandler(),
 		AuthCookie:         auth.CookieConfig{Name: cookieName},
@@ -2710,4 +2730,102 @@ func TestVendorPasswordResetFlow(t *testing.T) {
 		expectStatus(t, expiredToken, http.StatusUnprocessableEntity)
 		expectFieldError(t, expiredToken, "reset_token", "Invalid or expired reset token. Please verify your OTP again.")
 	})
+}
+
+var verificationOTPPattern = regexp.MustCompile(`Your verification code is: (\d{4})`)
+
+func extractVerificationOTPFromEmail(t *testing.T, msg mail.Message) string {
+	t.Helper()
+	matches := verificationOTPPattern.FindStringSubmatch(msg.Text)
+	if len(matches) != 2 {
+		t.Fatalf("could not extract 4-digit verification OTP from email text: %q", msg.Text)
+	}
+	return matches[1]
+}
+
+func TestVendorEmailVerificationFlow(t *testing.T) {
+	app := newTestApp(t)
+	ctx := context.Background()
+
+	vendorUser := app.createUser("verify-vendor@example.com", user.RoleKitchen, user.StatusActive)
+	token, err := app.tokens.Create(ctx, vendorUser.ID, "test-device")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unauthenticated requests are rejected.
+	expectStatus(t, app.do(request{
+		method: http.MethodPost,
+		path:   "/api/vendor/email/verification-code",
+	}), http.StatusUnauthorized)
+
+	// Send verification code.
+	sendRes := app.do(request{
+		method: http.MethodPost,
+		path:   "/api/vendor/email/verification-code",
+		bearer: token,
+	})
+	expectStatus(t, sendRes, http.StatusOK)
+
+	msg, ok := app.mailer.last()
+	if !ok {
+		t.Fatal("expected verification email to be sent")
+	}
+	otp := extractVerificationOTPFromEmail(t, msg)
+
+	// Resend cooldown prevents immediate re-send.
+	expectStatus(t, app.do(request{
+		method: http.MethodPost,
+		path:   "/api/vendor/email/verification-code",
+		bearer: token,
+	}), http.StatusTooManyRequests)
+
+	// Wrong code fails with 422.
+	wrongOTP := "0000"
+	if otp == wrongOTP {
+		wrongOTP = "9999"
+	}
+	wrongRes := app.do(request{
+		method: http.MethodPost,
+		path:   "/api/vendor/email/verify",
+		bearer: token,
+		body:   map[string]string{"otp": wrongOTP},
+	})
+	expectStatus(t, wrongRes, http.StatusUnprocessableEntity)
+	expectFieldError(t, wrongRes, "otp", "Invalid verification code.")
+
+	// Correct code verifies the email and sets email_verified_at.
+	verifyRes := app.do(request{
+		method: http.MethodPost,
+		path:   "/api/vendor/email/verify",
+		bearer: token,
+		body:   map[string]string{"otp": otp},
+	})
+	expectStatus(t, verifyRes, http.StatusOK)
+	userObj, ok := verifyRes.body["user"].(map[string]any)
+	if !ok || userObj["email_verified_at"] == nil {
+		t.Fatalf("expected verified user in response, got %v", verifyRes.body)
+	}
+
+	// GET /api/vendor/user reflects email_verified_at.
+	meRes := app.do(request{
+		method: http.MethodGet,
+		path:   "/api/vendor/user",
+		bearer: token,
+	})
+	expectStatus(t, meRes, http.StatusOK)
+	if meRes.body["email_verified_at"] == nil {
+		t.Fatalf("expected /api/vendor/user email_verified_at to be set, got %v", meRes.body)
+	}
+
+	// Requesting another code after verification reports already_verified.
+	alreadyRes := app.do(request{
+		method: http.MethodPost,
+		path:   "/api/vendor/email/verification-code",
+		bearer: token,
+	})
+	expectStatus(t, alreadyRes, http.StatusOK)
+	if alreadyRes.body["already_verified"] != true {
+		t.Fatalf("expected already_verified=true, got %v", alreadyRes.body)
+	}
 }
