@@ -88,6 +88,10 @@ func (r *Repository) FindByEmail(ctx context.Context, email string) (*User, erro
 	return r.findOne(ctx, `SELECT `+columns+` FROM users WHERE email = $1`, email)
 }
 
+func (r *Repository) FindByPhone(ctx context.Context, phone string) (*User, error) {
+	return r.findOne(ctx, `SELECT `+columns+` FROM users WHERE phone = $1`, phone)
+}
+
 type ListParams struct {
 	Search        string
 	SortField     string
@@ -221,6 +225,21 @@ func (r *Repository) Update(ctx context.Context, id int64, params UpdateParams) 
 	}
 
 	return u, nil
+}
+
+func (r *Repository) UpdatePassword(ctx context.Context, id int64, passwordHash, rememberToken string) error {
+	tag, err := r.db.Exec(ctx,
+		`UPDATE users SET password = $1, remember_token = $2, updated_at = NOW() WHERE id = $3`,
+		passwordHash, rememberToken, id,
+	)
+	if err != nil {
+		return fmt.Errorf("update user password: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+
+	return nil
 }
 
 func (r *Repository) Delete(ctx context.Context, id int64) error {

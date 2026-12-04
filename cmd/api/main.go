@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/munchdash/go-backend/internal/http/router"
 	"github.com/munchdash/go-backend/internal/http/vendors"
 	"github.com/munchdash/go-backend/internal/kitchen"
+	"github.com/munchdash/go-backend/internal/mail"
 	"github.com/munchdash/go-backend/internal/order"
 	"github.com/munchdash/go-backend/internal/rider"
 	"github.com/munchdash/go-backend/internal/setting"
@@ -60,7 +62,18 @@ func run() error {
 	transactions := transaction.NewRepository(pool)
 	settings := setting.NewCachedStore(setting.NewRepository(pool), setting.AppConfigCacheTTL)
 	tokens := auth.NewTokenService(pool, cfg.TokenTTL)
+	passwordResets := auth.NewPasswordResetService(pool)
 	throttle := auth.NewLoginThrottle(cfg.LoginMaxAttempts, cfg.LoginDecay)
+
+	var mailer mail.Sender
+	if strings.TrimSpace(cfg.ResendKey) != "" {
+		mailer, err = mail.NewResendSender(cfg.ResendKey, cfg.FormattedMailFrom())
+		if err != nil {
+			return err
+		}
+	} else {
+		mailer = mail.NewLogSender()
+	}
 
 	localStorage, err := storage.NewLocalStore(cfg.StorageDir)
 	if err != nil {
@@ -157,6 +170,16 @@ func run() error {
 		return err
 	}
 
+	vendorPasswordResetHandler, err := vendors.NewPasswordResetHandler(vendors.PasswordResetHandlerOptions{
+		Users:      users,
+		Resets:     passwordResets,
+		Mailer:     mailer,
+		BcryptCost: cfg.BcryptCost,
+	})
+	if err != nil {
+		return err
+	}
+
 	vendorAppConfigHandler, err := vendors.NewAppConfigHandler(vendors.AppConfigHandlerOptions{
 		Config: settings,
 	})
@@ -180,8 +203,9 @@ func run() error {
 			Settings:     adminSettingHandler,
 		},
 		Vendors: vendors.Handlers{
-			Auth:      vendorAuthHandler,
-			AppConfig: vendorAppConfigHandler,
+			Auth:          vendorAuthHandler,
+			PasswordReset: vendorPasswordResetHandler,
+			AppConfig:     vendorAppConfigHandler,
 		},
 		Storage:            localStorage.HTTPHandler(),
 		AuthCookie:         cookie,

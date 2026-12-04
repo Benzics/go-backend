@@ -54,6 +54,11 @@ func (u *User) CanAccessSystem() bool {
 	return u.IsActive()
 }
 
+// CanUseVendorPasswordReset matches the Laravel vendor OTP reset role allowlist.
+func (u *User) CanUseVendorPasswordReset() bool {
+	return u.Role == RoleKitchen || u.Role == RoleRider || u.Role == RoleCustomer
+}
+
 // SearchResult contains only the fields needed by the admin combobox search.
 type SearchResult struct {
 	ID    int64  `json:"id"`

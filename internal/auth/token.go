@@ -139,15 +139,19 @@ func HashSecret(secret string) string {
 }
 
 func generateSecret() string {
+	return generateRandomString(secretLength)
+}
+
+func generateRandomString(length int) string {
 	// 248 is the largest multiple of len(secretAlphabet) below 256; rejecting bytes above it keeps the distribution uniform.
 	const limit = 248
 
-	out := make([]byte, 0, secretLength)
-	buf := make([]byte, secretLength)
-	for len(out) < secretLength {
-		rand.Read(buf)
+	out := make([]byte, 0, length)
+	buf := make([]byte, length)
+	for len(out) < length {
+		_, _ = rand.Read(buf)
 		for _, b := range buf {
-			if b < limit && len(out) < secretLength {
+			if b < limit && len(out) < length {
 				out = append(out, secretAlphabet[int(b)%len(secretAlphabet)])
 			}
 		}

@@ -174,6 +174,8 @@ func TestMigrationsUpDownUp(t *testing.T) {
 		"settings",
 		"audits",
 		"transactions",
+		"password_reset_otps",
+		"password_reset_sessions",
 	}
 	for _, want := range expected {
 		if !slices.Contains(tables, want) {

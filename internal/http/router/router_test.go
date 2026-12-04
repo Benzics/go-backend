@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,6 +27,7 @@ import (
 	"github.com/munchdash/go-backend/internal/http/router"
 	"github.com/munchdash/go-backend/internal/http/vendors"
 	"github.com/munchdash/go-backend/internal/kitchen"
+	"github.com/munchdash/go-backend/internal/mail"
 	"github.com/munchdash/go-backend/internal/order"
 	"github.com/munchdash/go-backend/internal/rider"
 	"github.com/munchdash/go-backend/internal/setting"
@@ -39,12 +42,34 @@ const (
 	frontendOrigin = "http://localhost:3000"
 )
 
+type recordingMailer struct {
+	mu   sync.Mutex
+	sent []mail.Message
+}
+
+func (m *recordingMailer) Send(_ context.Context, msg mail.Message) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sent = append(m.sent, msg)
+	return nil
+}
+
+func (m *recordingMailer) last() (mail.Message, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.sent) == 0 {
+		return mail.Message{}, false
+	}
+	return m.sent[len(m.sent)-1], true
+}
+
 type testApp struct {
 	t      *testing.T
 	server *httptest.Server
 	pool   *pgxpool.Pool
 	users  *user.Repository
 	tokens *auth.TokenService
+	mailer *recordingMailer
 }
 
 func newTestApp(t *testing.T) *testApp {
@@ -78,6 +103,8 @@ func newTestApp(t *testing.T) *testApp {
 	transactions := transaction.NewRepository(pool)
 	settings := setting.NewCachedStore(setting.NewRepository(pool), setting.AppConfigCacheTTL)
 	tokens := auth.NewTokenService(pool, time.Hour)
+	passwordResets := auth.NewPasswordResetService(pool)
+	mailer := &recordingMailer{}
 	localStorage, err := storage.NewLocalStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -160,6 +187,16 @@ func newTestApp(t *testing.T) *testApp {
 		t.Fatal(err)
 	}
 
+	vendorPasswordResetHandler, err := vendors.NewPasswordResetHandler(vendors.PasswordResetHandlerOptions{
+		Users:      users,
+		Resets:     passwordResets,
+		Mailer:     mailer,
+		BcryptCost: bcrypt.MinCost,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	vendorAppConfigHandler, err := vendors.NewAppConfigHandler(vendors.AppConfigHandlerOptions{
 		Config: settings,
 	})
@@ -183,8 +220,9 @@ func newTestApp(t *testing.T) *testApp {
 			Settings:     settingHandler,
 		},
 		Vendors: vendors.Handlers{
-			Auth:      vendorAuthHandler,
-			AppConfig: vendorAppConfigHandler,
+			Auth:          vendorAuthHandler,
+			PasswordReset: vendorPasswordResetHandler,
+			AppConfig:     vendorAppConfigHandler,
 		},
 		Storage:            localStorage.HTTPHandler(),
 		AuthCookie:         cookie,
@@ -198,7 +236,7 @@ func newTestApp(t *testing.T) *testApp {
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 
-	return &testApp{t: t, server: server, pool: pool, users: users, tokens: tokens}
+	return &testApp{t: t, server: server, pool: pool, users: users, tokens: tokens, mailer: mailer}
 }
 
 func (a *testApp) createUser(email string, role user.Role, status user.Status) *user.User {
@@ -721,6 +759,15 @@ func TestAdminUsersRoutesMatchWithoutTrailingSlash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	vendorPasswordResetHandler, err := vendors.NewPasswordResetHandler(vendors.PasswordResetHandlerOptions{
+		Users:      user.NewRepository(nil),
+		Resets:     auth.NewPasswordResetService(nil),
+		Mailer:     &recordingMailer{},
+		BcryptCost: bcrypt.MinCost,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	appConfigProvider := fakeAppConfigProvider{
 		fn: func(_ context.Context) (map[string]string, error) {
 			return map[string]string{"currency": "NGN"}, nil
@@ -746,8 +793,9 @@ func TestAdminUsersRoutesMatchWithoutTrailingSlash(t *testing.T) {
 			Settings:     settingHandler,
 		},
 		Vendors: vendors.Handlers{
-			Auth:      vendorAuthHandler,
-			AppConfig: vendorAppConfigHandler,
+			Auth:          vendorAuthHandler,
+			PasswordReset: vendorPasswordResetHandler,
+			AppConfig:     vendorAppConfigHandler,
 		},
 		Storage:            localStorage.HTTPHandler(),
 		AuthCookie:         auth.CookieConfig{Name: cookieName},
@@ -2447,5 +2495,219 @@ func TestAppConfigEndpoints(t *testing.T) {
 		expectStatus(t, app.do(request{method: http.MethodGet, path: "/api/vendor/app-config"}), http.StatusUnauthorized)
 		expectStatus(t, app.do(request{method: http.MethodGet, path: "/api/vendor/app-config", bearer: app.bearerToken(customerUser)}), http.StatusForbidden)
 		expectStatus(t, app.do(request{method: http.MethodGet, path: "/api/vendor/app-config", bearer: app.bearerToken(inactiveVendor)}), http.StatusForbidden)
+	})
+}
+
+var otpPattern = regexp.MustCompile(`Your OTP code is: (\d{4})`)
+
+func extractOTPFromEmail(t *testing.T, msg mail.Message) string {
+	t.Helper()
+	matches := otpPattern.FindStringSubmatch(msg.Text)
+	if len(matches) != 2 {
+		t.Fatalf("could not extract 4-digit OTP from email text: %q", msg.Text)
+	}
+	return matches[1]
+}
+
+func TestVendorPasswordResetFlow(t *testing.T) {
+	app := newTestApp(t)
+	ctx := context.Background()
+
+	vendorUser := app.createUser("vendor-reset@example.com", user.RoleKitchen, user.StatusActive)
+	phone := "+2348099999999"
+	if _, err := app.pool.Exec(ctx, `UPDATE users SET phone = $1 WHERE id = $2`, phone, vendorUser.ID); err != nil {
+		t.Fatal(err)
+	}
+	adminUser := app.createUser("admin-reset@example.com", user.RoleAdmin, user.StatusActive)
+
+	t.Run("completes full email OTP reset flow and allows login with new password", func(t *testing.T) {
+		// Step 1: Request OTP.
+		forgotRes := app.do(request{
+			method: http.MethodPost,
+			path:   "/api/vendor/forgot-password",
+			body:   map[string]string{"email": vendorUser.Email},
+		})
+		expectStatus(t, forgotRes, http.StatusOK)
+
+		msg, ok := app.mailer.last()
+		if !ok || len(msg.To) != 1 || msg.To[0] != vendorUser.Email {
+			t.Fatalf("expected OTP email to %s, got %+v", vendorUser.Email, msg)
+		}
+		otp := extractOTPFromEmail(t, msg)
+
+		// Wrong OTP returns 422 and keeps OTP valid.
+		wrongOTP := "0000"
+		if otp == wrongOTP {
+			wrongOTP = "1111"
+		}
+		badVerify := app.do(request{
+			method: http.MethodPost,
+			path:   "/api/vendor/verify-otp",
+			body:   map[string]string{"email": vendorUser.Email, "otp": wrongOTP},
+		})
+		expectStatus(t, badVerify, http.StatusUnprocessableEntity)
+		expectFieldError(t, badVerify, "otp", "Invalid OTP code.")
+
+		// Step 2: Verify OTP.
+		verifyRes := app.do(request{
+			method: http.MethodPost,
+			path:   "/api/vendor/verify-otp",
+			body:   map[string]string{"email": vendorUser.Email, "otp": otp},
+		})
+		expectStatus(t, verifyRes, http.StatusOK)
+		resetToken, _ := verifyRes.body["reset_token"].(string)
+		if len(resetToken) != 64 {
+			t.Fatalf("reset_token length = %d, want 64", len(resetToken))
+		}
+
+		// Reusing the consumed OTP must fail.
+		reuseOTP := app.do(request{
+			method: http.MethodPost,
+			path:   "/api/vendor/verify-otp",
+			body:   map[string]string{"email": vendorUser.Email, "otp": otp},
+		})
+		expectStatus(t, reuseOTP, http.StatusUnprocessableEntity)
+		expectFieldError(t, reuseOTP, "otp", "Invalid or expired OTP. Please request a new one.")
+
+		// Step 3: Reset password (sending the exact payload shape from munchdash-vendors).
+		resetRes := app.do(request{
+			method: http.MethodPost,
+			path:   "/api/vendor/reset-password",
+			body: map[string]string{
+				"email":                 vendorUser.Email,
+				"reset_token":           resetToken,
+				"password":              "newsecret123",
+				"password_confirmation": "newsecret123",
+			},
+		})
+		expectStatus(t, resetRes, http.StatusOK)
+
+		// Reusing the consumed reset token must fail.
+		reuseToken := app.do(request{
+			method: http.MethodPost,
+			path:   "/api/vendor/reset-password",
+			body: map[string]string{
+				"reset_token":           resetToken,
+				"password":              "anothersecret123",
+				"password_confirmation": "anothersecret123",
+			},
+		})
+		expectStatus(t, reuseToken, http.StatusUnprocessableEntity)
+		expectFieldError(t, reuseToken, "reset_token", "Invalid or expired reset token. Please verify your OTP again.")
+
+		// Old password no longer works, new password works.
+		oldLogin := app.do(request{
+			method: http.MethodPost,
+			path:   "/api/vendor/login",
+			body:   map[string]string{"email": vendorUser.Email, "password": testPassword},
+		})
+		expectStatus(t, oldLogin, http.StatusUnprocessableEntity)
+
+		newLogin := app.do(request{
+			method: http.MethodPost,
+			path:   "/api/vendor/login",
+			body:   map[string]string{"email": vendorUser.Email, "password": "newsecret123"},
+		})
+		expectStatus(t, newLogin, http.StatusOK)
+	})
+
+	t.Run("completes OTP reset flow with phone identifier and blocks admins", func(t *testing.T) {
+		adminRes := app.do(request{
+			method: http.MethodPost,
+			path:   "/api/vendor/forgot-password",
+			body:   map[string]string{"email": adminUser.Email},
+		})
+		expectStatus(t, adminRes, http.StatusUnprocessableEntity)
+		expectFieldError(t, adminRes, "email", "This account is not authorized to use vendor password reset.")
+
+		forgotRes := app.do(request{
+			method: http.MethodPost,
+			path:   "/api/vendor/forgot-password",
+			body:   map[string]string{"phone": phone},
+		})
+		expectStatus(t, forgotRes, http.StatusOK)
+
+		msg, ok := app.mailer.last()
+		if !ok {
+			t.Fatal("expected OTP email to be sent")
+		}
+		otp := extractOTPFromEmail(t, msg)
+
+		verifyRes := app.do(request{
+			method: http.MethodPost,
+			path:   "/api/vendor/verify-otp",
+			body:   map[string]string{"phone": phone, "otp": otp},
+		})
+		expectStatus(t, verifyRes, http.StatusOK)
+		resetToken, _ := verifyRes.body["reset_token"].(string)
+
+		resetRes := app.do(request{
+			method: http.MethodPost,
+			path:   "/api/vendor/reset-password",
+			body: map[string]string{
+				"reset_token":           resetToken,
+				"password":              "phonepass123",
+				"password_confirmation": "phonepass123",
+			},
+		})
+		expectStatus(t, resetRes, http.StatusOK)
+	})
+
+	t.Run("rejects expired OTPs and expired reset tokens", func(t *testing.T) {
+		expUser := app.createUser("expiring-vendor@example.com", user.RoleKitchen, user.StatusActive)
+
+		forgotRes := app.do(request{
+			method: http.MethodPost,
+			path:   "/api/vendor/forgot-password",
+			body:   map[string]string{"email": expUser.Email},
+		})
+		expectStatus(t, forgotRes, http.StatusOK)
+		msg, _ := app.mailer.last()
+		otp := extractOTPFromEmail(t, msg)
+
+		if _, err := app.pool.Exec(ctx, `UPDATE password_reset_otps SET expires_at = NOW() - INTERVAL '1 minute' WHERE identifier = $1`, expUser.Email); err != nil {
+			t.Fatal(err)
+		}
+
+		expiredOTP := app.do(request{
+			method: http.MethodPost,
+			path:   "/api/vendor/verify-otp",
+			body:   map[string]string{"email": expUser.Email, "otp": otp},
+		})
+		expectStatus(t, expiredOTP, http.StatusUnprocessableEntity)
+		expectFieldError(t, expiredOTP, "otp", "Invalid or expired OTP. Please request a new one.")
+
+		// Request a fresh OTP, verify it, then expire the reset session.
+		expectStatus(t, app.do(request{
+			method: http.MethodPost,
+			path:   "/api/vendor/forgot-password",
+			body:   map[string]string{"email": expUser.Email},
+		}), http.StatusOK)
+		msg2, _ := app.mailer.last()
+		otp2 := extractOTPFromEmail(t, msg2)
+
+		verifyRes := app.do(request{
+			method: http.MethodPost,
+			path:   "/api/vendor/verify-otp",
+			body:   map[string]string{"email": expUser.Email, "otp": otp2},
+		})
+		expectStatus(t, verifyRes, http.StatusOK)
+		resetToken, _ := verifyRes.body["reset_token"].(string)
+
+		if _, err := app.pool.Exec(ctx, `UPDATE password_reset_sessions SET expires_at = NOW() - INTERVAL '1 minute' WHERE user_id = $1`, expUser.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		expiredToken := app.do(request{
+			method: http.MethodPost,
+			path:   "/api/vendor/reset-password",
+			body: map[string]string{
+				"reset_token":           resetToken,
+				"password":              "freshpass123",
+				"password_confirmation": "freshpass123",
+			},
+		})
+		expectStatus(t, expiredToken, http.StatusUnprocessableEntity)
+		expectFieldError(t, expiredToken, "reset_token", "Invalid or expired reset token. Please verify your OTP again.")
 	})
 }

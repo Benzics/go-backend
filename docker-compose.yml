@@ -16,6 +16,9 @@ services:
       AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-true}
       AUTH_COOKIE_SAMESITE: ${AUTH_COOKIE_SAMESITE:-lax}
       STORAGE_DIR: ${STORAGE_DIR:-/app/storage/app/public}
+      RESEND_KEY: ${RESEND_KEY:-}
+      MAIL_FROM: ${MAIL_FROM:-info@munchdashng.com}
+      MAIL_FROM_NAME: ${MAIL_FROM_NAME:-MunchDash}
     volumes:
       - app-storage:/app/storage/app/public
     depends_on:

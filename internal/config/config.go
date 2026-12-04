@@ -31,6 +31,10 @@ type Config struct {
 	AuthCookieSameSite string `env:"AUTH_COOKIE_SAMESITE" envDefault:"lax"`
 
 	StorageDir string `env:"STORAGE_DIR" envDefault:"./storage/app/public"`
+
+	ResendKey    string `env:"RESEND_KEY"`
+	MailFrom     string `env:"MAIL_FROM" envDefault:"info@munchdashng.com"`
+	MailFromName string `env:"MAIL_FROM_NAME" envDefault:"MunchDash"`
 }
 
 // Load reads configuration from the environment, loading a .env file first if one exists.
@@ -49,12 +53,30 @@ func Load() (Config, error) {
 	if sameSite == http.SameSiteNoneMode && !cfg.AuthCookieSecure {
 		return Config{}, errors.New("load config: AUTH_COOKIE_SAMESITE=none requires AUTH_COOKIE_SECURE=true")
 	}
+	if strings.TrimSpace(cfg.MailFrom) == "" {
+		return Config{}, errors.New("load config: MAIL_FROM is required")
+	}
+	if cfg.IsProduction() && strings.TrimSpace(cfg.ResendKey) == "" {
+		return Config{}, errors.New("load config: RESEND_KEY is required in production")
+	}
 
 	return cfg, nil
 }
 
 func (c Config) IsProduction() bool {
 	return c.AppEnv == "production"
+}
+
+func (c Config) FormattedMailFrom() string {
+	from := strings.TrimSpace(c.MailFrom)
+	if from == "" || strings.Contains(from, "<") {
+		return from
+	}
+	name := strings.TrimSpace(c.MailFromName)
+	if name == "" {
+		return from
+	}
+	return fmt.Sprintf("%s <%s>", name, from)
 }
 
 func ParseSameSite(value string) (http.SameSite, error) {
