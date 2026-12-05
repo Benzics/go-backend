@@ -77,9 +77,23 @@ func NewKitchenProfileHandler(opts KitchenProfileHandlerOptions) (*KitchenProfil
 }
 
 type kitchenProfileResponse struct {
-	Message          string           `json:"message,omitempty"`
-	Kitchen          *kitchen.Kitchen `json:"kitchen"`
-	ProfileCompleted bool             `json:"profile_completed"`
+	Message                       string           `json:"message,omitempty"`
+	Kitchen                       *kitchen.Kitchen `json:"kitchen"`
+	ProfileCompleted              bool             `json:"profile_completed"`
+	PayoutCompleted               bool             `json:"payout_completed"`
+	BusinessVerificationCompleted bool             `json:"business_verification_completed"`
+	BusinessVerified              bool             `json:"business_verified"`
+}
+
+func newKitchenProfileResponse(message string, k *kitchen.Kitchen) kitchenProfileResponse {
+	return kitchenProfileResponse{
+		Message:                       message,
+		Kitchen:                       k,
+		ProfileCompleted:              k.IsProfileComplete(),
+		PayoutCompleted:               k.IsPayoutComplete(),
+		BusinessVerificationCompleted: k.IsBusinessVerificationComplete(),
+		BusinessVerified:              k.IsBusinessVerified(),
+	}
 }
 
 // Show handles GET /api/vendor/kitchen.
@@ -100,10 +114,7 @@ func (h *KitchenProfileHandler) Show(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	api.JSON(w, http.StatusOK, kitchenProfileResponse{
-		Kitchen:          k,
-		ProfileCompleted: k.IsProfileComplete(),
-	})
+	api.JSON(w, http.StatusOK, newKitchenProfileResponse("", k))
 }
 
 // Update handles POST/PUT /api/vendor/kitchen/profile (JSON or multipart/form-data).
@@ -163,11 +174,7 @@ func (h *KitchenProfileHandler) Update(w http.ResponseWriter, r *http.Request) {
 		_ = h.images.Delete(oldPath)
 	}
 
-	api.JSON(w, http.StatusOK, kitchenProfileResponse{
-		Message:          "Kitchen profile saved successfully.",
-		Kitchen:          updated,
-		ProfileCompleted: updated.IsProfileComplete(),
-	})
+	api.JSON(w, http.StatusOK, newKitchenProfileResponse("Kitchen profile saved successfully.", updated))
 }
 
 func (h *KitchenProfileHandler) saveUploadedPhotos(r *http.Request, files map[string]*multipart.FileHeader) (map[string]string, api.ValidationErrors, error) {

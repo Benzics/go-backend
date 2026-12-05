@@ -20,11 +20,15 @@ const (
 
 	// DefaultMaxImageBytes is the per-file size limit for uploaded images (5 MiB).
 	DefaultMaxImageBytes int64 = 5 << 20
+
+	// DefaultMaxDocumentBytes is the per-file size limit for uploaded verification documents (10 MiB).
+	DefaultMaxDocumentBytes int64 = 10 << 20
 )
 
 var (
-	ErrFileTooLarge     = errors.New("file exceeds maximum allowed size")
-	ErrInvalidImageType = errors.New("file must be a valid JPEG, PNG, WebP, or GIF image")
+	ErrFileTooLarge        = errors.New("file exceeds maximum allowed size")
+	ErrInvalidImageType    = errors.New("file must be a valid JPEG, PNG, WebP, or GIF image")
+	ErrInvalidDocumentType = errors.New("file must be a valid JPEG, PNG, or PDF document")
 )
 
 var allowedImageExtensions = map[string]string{
@@ -32,6 +36,12 @@ var allowedImageExtensions = map[string]string{
 	"image/png":  ".png",
 	"image/webp": ".webp",
 	"image/gif":  ".gif",
+}
+
+var allowedDocumentExtensions = map[string]string{
+	"image/jpeg":      ".jpg",
+	"image/png":       ".png",
+	"application/pdf": ".pdf",
 }
 
 // LocalStore persists uploaded files under a root directory and serves them under /storage/.
@@ -105,6 +115,58 @@ func (s *LocalStore) SaveImage(ctx context.Context, subdir string, r io.Reader, 
 	return PublicURLPrefix + path.Join(cleanSubdir, filename), nil
 }
 
+// SaveDocument validates an uploaded verification document's size and content type (JPEG, PNG, or PDF),
+// writes it to <root>/<subdir>, and returns its public relative path ("storage/<subdir>/<filename>").
+func (s *LocalStore) SaveDocument(ctx context.Context, subdir string, r io.Reader, maxBytes int64) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
+	cleanSubdir, err := sanitizeSubdir(subdir)
+	if err != nil {
+		return "", err
+	}
+
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxDocumentBytes
+	}
+
+	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("read uploaded document: %w", err)
+	}
+	if int64(len(data)) > maxBytes {
+		return "", ErrFileTooLarge
+	}
+	if len(data) == 0 {
+		return "", ErrInvalidDocumentType
+	}
+
+	mimeType := detectDocumentContentType(data)
+	ext, ok := allowedDocumentExtensions[mimeType]
+	if !ok {
+		return "", ErrInvalidDocumentType
+	}
+
+	name, err := randomHex(16)
+	if err != nil {
+		return "", fmt.Errorf("generate document filename: %w", err)
+	}
+	filename := name + ext
+
+	targetDir := filepath.Join(s.rootDir, filepath.FromSlash(cleanSubdir))
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		return "", fmt.Errorf("create storage directory: %w", err)
+	}
+
+	targetPath := filepath.Join(targetDir, filename)
+	if err := os.WriteFile(targetPath, data, 0o644); err != nil {
+		return "", fmt.Errorf("write uploaded document: %w", err)
+	}
+
+	return PublicURLPrefix + path.Join(cleanSubdir, filename), nil
+}
+
 // Delete removes a file previously returned by SaveImage. Missing files are ignored.
 func (s *LocalStore) Delete(publicPath string) error {
 	trimmed := strings.TrimPrefix(strings.TrimSpace(publicPath), "/")
@@ -148,6 +210,13 @@ func detectImageContentType(data []byte) string {
 	// http.DetectContentType handles JPEG, PNG, GIF, and WebP (RIFF....WEBP).
 	if len(data) >= 12 && bytes.Equal(data[0:4], []byte("RIFF")) && bytes.Equal(data[8:12], []byte("WEBP")) {
 		return "image/webp"
+	}
+	return http.DetectContentType(data)
+}
+
+func detectDocumentContentType(data []byte) string {
+	if bytes.HasPrefix(data, []byte("%PDF-")) {
+		return "application/pdf"
 	}
 	return http.DetectContentType(data)
 }

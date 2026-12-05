@@ -90,14 +90,8 @@ type resendErrorResponse struct {
 
 // Send posts an email message to Resend's /emails endpoint.
 func (s *ResendSender) Send(ctx context.Context, msg Message) error {
-	if len(msg.To) == 0 {
-		return errors.New("send email: at least one recipient is required")
-	}
-	if strings.TrimSpace(msg.Subject) == "" {
-		return errors.New("send email: subject is required")
-	}
-	if strings.TrimSpace(msg.HTML) == "" && strings.TrimSpace(msg.Text) == "" {
-		return errors.New("send email: html or text body is required")
+	if err := validateMessage(msg); err != nil {
+		return err
 	}
 
 	payload := resendEmailRequest{

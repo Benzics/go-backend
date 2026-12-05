@@ -13,6 +13,7 @@ type Handlers struct {
 	PasswordReset     *PasswordResetHandler
 	EmailVerification *EmailVerificationHandler
 	KitchenProfile    *KitchenProfileHandler
+	KitchenKYB        *KitchenKYBHandler
 	AppConfig         *AppConfigHandler
 }
 
@@ -60,6 +61,13 @@ func RegisterRoutes(r chi.Router, opts RouteOptions) {
 				r.Get("/kitchen", opts.Handlers.KitchenProfile.Show)
 				r.Post("/kitchen/profile", opts.Handlers.KitchenProfile.Update)
 				r.Put("/kitchen/profile", opts.Handlers.KitchenProfile.Update)
+				r.Post("/kitchen/payout", opts.Handlers.KitchenProfile.UpdatePayout)
+				r.Put("/kitchen/payout", opts.Handlers.KitchenProfile.UpdatePayout)
+			}
+
+			if opts.Handlers.KitchenKYB != nil {
+				r.Post("/kitchen/business-verification", opts.Handlers.KitchenKYB.Submit)
+				r.Put("/kitchen/business-verification", opts.Handlers.KitchenKYB.Submit)
 			}
 
 			if opts.Handlers.AppConfig != nil {

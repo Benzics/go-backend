@@ -287,4 +287,44 @@ func TestSettingUpdate(t *testing.T) {
 			t.Fatalf("status = %d, want 500, body = %s", rec.Code, rec.Body.String())
 		}
 	})
+
+	t.Run("updates unregistered_sales_limit alongside currency", func(t *testing.T) {
+		var gotValues map[string]string
+		store := &fakeSettingStore{
+			setValuesFn: func(_ context.Context, values map[string]string) (map[string]string, error) {
+				gotValues = values
+				return values, nil
+			},
+		}
+
+		rec := doRequest(t, newSettingTestRouter(t, store), http.MethodPut, "/api/admin/settings", map[string]any{
+			"currency":                 "NGN",
+			"unregistered_sales_limit": "750000.50",
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200, body = %s", rec.Code, rec.Body.String())
+		}
+		if gotValues["unregistered_sales_limit"] != "750000.5" {
+			t.Fatalf("got unregistered_sales_limit = %q, want 750000.5", gotValues["unregistered_sales_limit"])
+		}
+	})
+
+	t.Run("rejects invalid unregistered_sales_limit values", func(t *testing.T) {
+		invalidValues := []any{"", "-100", "abc", "12.345", nil, true}
+		for _, val := range invalidValues {
+			store := &fakeSettingStore{
+				setValuesFn: func(_ context.Context, _ map[string]string) (map[string]string, error) {
+					t.Fatal("SetValues must not be called on invalid limit")
+					return nil, nil
+				},
+			}
+			rec := doRequest(t, newSettingTestRouter(t, store), http.MethodPut, "/api/admin/settings", map[string]any{
+				"currency":                 "NGN",
+				"unregistered_sales_limit": val,
+			})
+			if rec.Code != http.StatusUnprocessableEntity {
+				t.Fatalf("value %#v: status = %d, want 422; body=%s", val, rec.Code, rec.Body.String())
+			}
+		}
+	})
 }

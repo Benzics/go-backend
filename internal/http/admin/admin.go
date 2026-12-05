@@ -25,6 +25,7 @@ type Handlers struct {
 	Customers    *CustomerHandler
 	Riders       *RiderHandler
 	Kitchens     *KitchenHandler
+	KYB          *KYBHandler
 	Orders       *OrderHandler
 	Transactions *TransactionHandler
 	Settings     *SettingHandler
@@ -153,6 +154,17 @@ func RegisterRoutes(r chi.Router, opts RouteOptions) {
 				r.Route("/settings", func(r chi.Router) {
 					r.Get("/", opts.Handlers.Settings.Index)
 					r.Put("/", opts.Handlers.Settings.Update)
+				})
+			}
+
+			if opts.Handlers.KYB != nil {
+				r.Route("/kyb", func(r chi.Router) {
+					r.Get("/", opts.Handlers.KYB.List)
+					r.Route("/{id}", func(r chi.Router) {
+						r.Get("/", opts.Handlers.KYB.Show)
+						r.Post("/approve", opts.Handlers.KYB.Approve)
+						r.Post("/disapprove", opts.Handlers.KYB.Disapprove)
+					})
 				})
 			}
 		})

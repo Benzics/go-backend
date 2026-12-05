@@ -177,6 +177,7 @@ func TestMigrationsUpDownUp(t *testing.T) {
 		"password_reset_otps",
 		"password_reset_sessions",
 		"email_verification_otps",
+		"kitchen_kyb_submissions",
 	}
 	for _, want := range expected {
 		if !slices.Contains(tables, want) {

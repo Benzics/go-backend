@@ -1,0 +1,5 @@
+ALTER TABLE kitchens
+    ADD COLUMN IF NOT EXISTS bank_name VARCHAR(255) NULL,
+    ADD COLUMN IF NOT EXISTS bank_account_name VARCHAR(255) NULL,
+    ADD COLUMN IF NOT EXISTS bank_account_number VARCHAR(50) NULL,
+    ADD COLUMN IF NOT EXISTS payout_completed_at TIMESTAMPTZ NULL;

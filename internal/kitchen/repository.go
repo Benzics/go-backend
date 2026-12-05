@@ -24,12 +24,16 @@ const (
 const kitchenSelectColumns = `
 	k.id, k.user_id, k.name, k.slug, k.description, k.address, k.city, k.state,
 	k.latitude::text, k.longitude::text, k.cover_photo, k.profile_photo, k.is_active,
-	k.profile_completed_at, k.created_at, k.updated_at`
+	k.profile_completed_at, k.bank_name, k.bank_account_name, k.bank_account_number,
+	k.payout_completed_at, k.is_business_registered, k.business_verification_status,
+	k.business_verification_completed_at, k.business_verified_at, k.created_at, k.updated_at`
 
 const kitchenReturningColumns = `
 	id, user_id, name, slug, description, address, city, state,
 	latitude::text, longitude::text, cover_photo, profile_photo, is_active,
-	profile_completed_at, created_at, updated_at`
+	profile_completed_at, bank_name, bank_account_name, bank_account_number,
+	payout_completed_at, is_business_registered, business_verification_status,
+	business_verification_completed_at, business_verified_at, created_at, updated_at`
 
 const ownerSelectColumns = `
 	u.id, u.name, u.email, u.phone, u.email_verified_at, u.role, u.status,
@@ -155,6 +159,12 @@ func (r *Repository) FindBySlug(ctx context.Context, slug string) (*Kitchen, err
 	}
 	k.Audits = &audits
 
+	latestKYB, err := r.findLatestKYBByKitchenID(ctx, r.db, k.ID)
+	if err != nil {
+		return nil, err
+	}
+	k.LatestKYB = latestKYB
+
 	return k, nil
 }
 
@@ -174,6 +184,13 @@ func (r *Repository) FindByUserID(ctx context.Context, userID int64) (*Kitchen, 
 	if err != nil {
 		return nil, fmt.Errorf("find kitchen by user id: %w", err)
 	}
+
+	latestKYB, err := r.findLatestKYBByKitchenID(ctx, r.db, k.ID)
+	if err != nil {
+		return nil, err
+	}
+	k.LatestKYB = latestKYB
+
 	return k, nil
 }
 
@@ -339,6 +356,10 @@ type UpdateParams struct {
 	ProfilePhoto         NullableField[string]
 	IsActive             *bool
 	MarkProfileCompleted bool
+	BankName             NullableField[string]
+	BankAccountName      NullableField[string]
+	BankAccountNumber    NullableField[string]
+	MarkPayoutCompleted  bool
 }
 
 func (r *Repository) Update(ctx context.Context, slug string, params UpdateParams, audit AuditMetadata) (*Kitchen, error) {
@@ -646,21 +667,44 @@ func nullableText(value string, maxLen int) *string {
 
 func kitchenAuditSnapshot(k *Kitchen) map[string]any {
 	return map[string]any{
-		"id":                   k.ID,
-		"user_id":              k.UserID,
-		"name":                 k.Name,
-		"slug":                 derefOrNil(k.Slug),
-		"description":          derefOrNil(k.Description),
-		"address":              k.Address,
-		"city":                 derefOrNil(k.City),
-		"state":                derefOrNil(k.State),
-		"latitude":             derefOrNil(k.Latitude),
-		"longitude":            derefOrNil(k.Longitude),
-		"cover_photo":          derefOrNil(k.CoverPhoto),
-		"profile_photo":        derefOrNil(k.ProfilePhoto),
-		"is_active":            k.IsActive,
-		"profile_completed_at": derefTimeOrNil(k.ProfileCompletedAt),
+		"id":                                 k.ID,
+		"user_id":                            k.UserID,
+		"name":                               k.Name,
+		"slug":                               derefOrNil(k.Slug),
+		"description":                        derefOrNil(k.Description),
+		"address":                            k.Address,
+		"city":                               derefOrNil(k.City),
+		"state":                              derefOrNil(k.State),
+		"latitude":                           derefOrNil(k.Latitude),
+		"longitude":                          derefOrNil(k.Longitude),
+		"cover_photo":                        derefOrNil(k.CoverPhoto),
+		"profile_photo":                      derefOrNil(k.ProfilePhoto),
+		"is_active":                          k.IsActive,
+		"profile_completed_at":               derefTimeOrNil(k.ProfileCompletedAt),
+		"bank_name":                          derefOrNil(k.BankName),
+		"bank_account_name":                  derefOrNil(k.BankAccountName),
+		"bank_account_number":                maskAccountNumber(k.BankAccountNumber),
+		"payout_completed_at":                derefTimeOrNil(k.PayoutCompletedAt),
+		"is_business_registered":             k.IsBusinessRegistered,
+		"business_verification_status":       string(k.BusinessVerificationStatus),
+		"business_verification_completed_at": derefTimeOrNil(k.BusinessVerificationCompletedAt),
+		"business_verified_at":               derefTimeOrNil(k.BusinessVerifiedAt),
 	}
+}
+
+func maskAccountNumber(s *string) any {
+	if s == nil {
+		return nil
+	}
+	trimmed := strings.TrimSpace(*s)
+	if trimmed == "" {
+		return nil
+	}
+	runes := []rune(trimmed)
+	if len(runes) <= 4 {
+		return strings.Repeat("*", len(runes))
+	}
+	return strings.Repeat("*", len(runes)-4) + string(runes[len(runes)-4:])
 }
 
 func diffKitchenAudit(before, after *Kitchen) (oldValues, newValues map[string]any) {
@@ -762,6 +806,18 @@ func buildKitchenUpdateClauses(params UpdateParams) ([]string, []any) {
 	if params.MarkProfileCompleted {
 		setClauses = append(setClauses, "profile_completed_at = COALESCE(profile_completed_at, NOW())")
 	}
+	if params.BankName.Set {
+		add("bank_name", params.BankName.Value)
+	}
+	if params.BankAccountName.Set {
+		add("bank_account_name", params.BankAccountName.Value)
+	}
+	if params.BankAccountNumber.Set {
+		add("bank_account_number", params.BankAccountNumber.Value)
+	}
+	if params.MarkPayoutCompleted {
+		setClauses = append(setClauses, "payout_completed_at = COALESCE(payout_completed_at, NOW())")
+	}
 
 	return setClauses, args
 }
@@ -798,7 +854,9 @@ func scanKitchen(row pgx.Row) (*Kitchen, error) {
 	err := row.Scan(
 		&k.ID, &k.UserID, &k.Name, &k.Slug, &k.Description, &k.Address, &k.City, &k.State,
 		&k.Latitude, &k.Longitude, &k.CoverPhoto, &k.ProfilePhoto, &k.IsActive,
-		&k.ProfileCompletedAt, &k.CreatedAt, &k.UpdatedAt,
+		&k.ProfileCompletedAt, &k.BankName, &k.BankAccountName, &k.BankAccountNumber,
+		&k.PayoutCompletedAt, &k.IsBusinessRegistered, &k.BusinessVerificationStatus,
+		&k.BusinessVerificationCompletedAt, &k.BusinessVerifiedAt, &k.CreatedAt, &k.UpdatedAt,
 	)
 	if err != nil {
 		return nil, err
@@ -814,7 +872,9 @@ func scanKitchenWithUser(row pgx.Row) (*Kitchen, error) {
 	err := row.Scan(
 		&k.ID, &k.UserID, &k.Name, &k.Slug, &k.Description, &k.Address, &k.City, &k.State,
 		&k.Latitude, &k.Longitude, &k.CoverPhoto, &k.ProfilePhoto, &k.IsActive,
-		&k.ProfileCompletedAt, &k.CreatedAt, &k.UpdatedAt,
+		&k.ProfileCompletedAt, &k.BankName, &k.BankAccountName, &k.BankAccountNumber,
+		&k.PayoutCompletedAt, &k.IsBusinessRegistered, &k.BusinessVerificationStatus,
+		&k.BusinessVerificationCompletedAt, &k.BusinessVerifiedAt, &k.CreatedAt, &k.UpdatedAt,
 		&u.ID, &u.Name, &u.Email, &u.Phone, &u.EmailVerifiedAt, &u.Role, &u.Status,
 		&u.DeliveryStatus, &u.OnboardingComplete, &u.CreatedAt, &u.UpdatedAt,
 	)

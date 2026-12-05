@@ -110,3 +110,47 @@ func TestLocalStoreValidation(t *testing.T) {
 		}
 	})
 }
+
+func TestLocalStoreSaveDocument(t *testing.T) {
+	dir := t.TempDir()
+	store, err := storage.NewLocalStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	validPDF := []byte("%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n")
+
+	t.Run("saves PDF document", func(t *testing.T) {
+		relPath, err := store.SaveDocument(context.Background(), "kitchens/kyb", bytes.NewReader(validPDF), 1024)
+		if err != nil {
+			t.Fatalf("SaveDocument PDF failed: %v", err)
+		}
+		if !strings.HasPrefix(relPath, "storage/kitchens/kyb/") || !strings.HasSuffix(relPath, ".pdf") {
+			t.Fatalf("unexpected relative path: %q", relPath)
+		}
+	})
+
+	t.Run("saves PNG document", func(t *testing.T) {
+		relPath, err := store.SaveDocument(context.Background(), "kitchens/kyb", bytes.NewReader(validPNG), 1024)
+		if err != nil {
+			t.Fatalf("SaveDocument PNG failed: %v", err)
+		}
+		if !strings.HasSuffix(relPath, ".png") {
+			t.Fatalf("unexpected relative path: %q", relPath)
+		}
+	})
+
+	t.Run("rejects unsupported document types", func(t *testing.T) {
+		_, err := store.SaveDocument(context.Background(), "kitchens/kyb", strings.NewReader("plain text"), 1024)
+		if !errors.Is(err, storage.ErrInvalidDocumentType) {
+			t.Fatalf("err = %v, want ErrInvalidDocumentType", err)
+		}
+	})
+
+	t.Run("rejects oversized document", func(t *testing.T) {
+		_, err := store.SaveDocument(context.Background(), "kitchens/kyb", bytes.NewReader(validPDF), 10)
+		if !errors.Is(err, storage.ErrFileTooLarge) {
+			t.Fatalf("err = %v, want ErrFileTooLarge", err)
+		}
+	})
+}

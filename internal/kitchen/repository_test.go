@@ -201,3 +201,78 @@ func TestReplacedPhotoPaths(t *testing.T) {
 		t.Fatalf("replacedPhotoPaths(cleared) = %v, want %v", got, want)
 	}
 }
+
+func TestKitchenIsPayoutComplete(t *testing.T) {
+	now := time.Now().UTC()
+	var nilKitchen *Kitchen
+	if nilKitchen.IsPayoutComplete() {
+		t.Fatal("nil kitchen should not report payout complete")
+	}
+	if (&Kitchen{}).IsPayoutComplete() {
+		t.Fatal("kitchen without payout_completed_at should not report payout complete")
+	}
+	if !(&Kitchen{PayoutCompletedAt: &now}).IsPayoutComplete() {
+		t.Fatal("kitchen with payout_completed_at should report payout complete")
+	}
+}
+
+func TestBuildKitchenUpdateClausesWithPayout(t *testing.T) {
+	bankName := "GTBank"
+	accountName := "Mama Put Bistro"
+	accountNumber := "0123456789"
+	clauses, args := buildKitchenUpdateClauses(UpdateParams{
+		BankName:            NullableField[string]{Set: true, Value: &bankName},
+		BankAccountName:     NullableField[string]{Set: true, Value: &accountName},
+		BankAccountNumber:   NullableField[string]{Set: true, Value: &accountNumber},
+		MarkPayoutCompleted: true,
+	})
+
+	wantClauses := []string{
+		"bank_name = $1",
+		"bank_account_name = $2",
+		"bank_account_number = $3",
+		"payout_completed_at = COALESCE(payout_completed_at, NOW())",
+	}
+	if !reflect.DeepEqual(clauses, wantClauses) {
+		t.Fatalf("clauses = %v, want %v", clauses, wantClauses)
+	}
+	if len(args) != 3 {
+		t.Fatalf("len(args) = %d, want 3", len(args))
+	}
+}
+
+func TestDiffKitchenAuditMasksAccountNumber(t *testing.T) {
+	bankName := "Access Bank"
+	accountName := "Ada's Kitchen"
+	accountNumber := "0123456789"
+	before := &Kitchen{ID: 1, UserID: 2, Name: "Ada's Kitchen", Address: "1 Main St", IsActive: true}
+	after := &Kitchen{
+		ID:                1,
+		UserID:            2,
+		Name:              "Ada's Kitchen",
+		Address:           "1 Main St",
+		IsActive:          true,
+		BankName:          &bankName,
+		BankAccountName:   &accountName,
+		BankAccountNumber: &accountNumber,
+	}
+
+	oldVals, newVals := diffKitchenAudit(before, after)
+	wantOld := map[string]any{
+		"bank_name":           nil,
+		"bank_account_name":   nil,
+		"bank_account_number": nil,
+	}
+	wantNew := map[string]any{
+		"bank_name":           "Access Bank",
+		"bank_account_name":   "Ada's Kitchen",
+		"bank_account_number": "******6789",
+	}
+
+	if !reflect.DeepEqual(oldVals, wantOld) {
+		t.Fatalf("oldValues = %#v, want %#v", oldVals, wantOld)
+	}
+	if !reflect.DeepEqual(newVals, wantNew) {
+		t.Fatalf("newValues = %#v, want %#v", newVals, wantNew)
+	}
+}

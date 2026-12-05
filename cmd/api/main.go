@@ -66,15 +66,27 @@ func run() error {
 	emailVerifications := auth.NewEmailVerificationService(pool)
 	throttle := auth.NewLoginThrottle(cfg.LoginMaxAttempts, cfg.LoginDecay)
 
-	var mailer mail.Sender
+	var baseMailer mail.Sender
 	if strings.TrimSpace(cfg.ResendKey) != "" {
-		mailer, err = mail.NewResendSender(cfg.ResendKey, cfg.FormattedMailFrom())
+		baseMailer, err = mail.NewResendSender(cfg.ResendKey, cfg.FormattedMailFrom())
 		if err != nil {
 			return err
 		}
 	} else {
-		mailer = mail.NewLogSender()
+		baseMailer = mail.NewLogSender()
 	}
+
+	mailer, err := mail.NewAsyncSender(baseMailer)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+		defer cancel()
+		if closeErr := mailer.Close(closeCtx); closeErr != nil {
+			slog.Error("failed to drain outbound email queue", "error", closeErr)
+		}
+	}()
 
 	localStorage, err := storage.NewLocalStore(cfg.StorageDir)
 	if err != nil {
@@ -131,6 +143,15 @@ func run() error {
 	adminKitchenHandler, err := admin.NewKitchenHandler(admin.KitchenHandlerOptions{
 		Kitchens:    kitchens,
 		Images:      localStorage,
+		CurrentUser: auth.UserFromContext,
+	})
+	if err != nil {
+		return err
+	}
+
+	adminKYBHandler, err := admin.NewKYBHandler(admin.KYBHandlerOptions{
+		KYB:         kitchens,
+		Mailer:      mailer,
 		CurrentUser: auth.UserFromContext,
 	})
 	if err != nil {
@@ -198,6 +219,14 @@ func run() error {
 		return err
 	}
 
+	vendorKitchenKYBHandler, err := vendors.NewKitchenKYBHandler(vendors.KitchenKYBHandlerOptions{
+		Kitchens:  kitchens,
+		Documents: localStorage,
+	})
+	if err != nil {
+		return err
+	}
+
 	vendorAppConfigHandler, err := vendors.NewAppConfigHandler(vendors.AppConfigHandlerOptions{
 		Config: settings,
 	})
@@ -216,6 +245,7 @@ func run() error {
 			Customers:    adminCustomerHandler,
 			Riders:       adminRiderHandler,
 			Kitchens:     adminKitchenHandler,
+			KYB:          adminKYBHandler,
 			Orders:       adminOrderHandler,
 			Transactions: adminTransactionHandler,
 			Settings:     adminSettingHandler,
@@ -225,6 +255,7 @@ func run() error {
 			PasswordReset:     vendorPasswordResetHandler,
 			EmailVerification: vendorEmailVerificationHandler,
 			KitchenProfile:    vendorKitchenProfileHandler,
+			KitchenKYB:        vendorKitchenKYBHandler,
 			AppConfig:         vendorAppConfigHandler,
 		},
 		Storage:            localStorage.HTTPHandler(),
@@ -264,5 +295,7 @@ func run() error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
 
-	return server.Shutdown(shutdownCtx)
+	shutdownErr := server.Shutdown(shutdownCtx)
+	mailErr := mailer.Close(shutdownCtx)
+	return errors.Join(shutdownErr, mailErr)
 }
