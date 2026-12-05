@@ -3,6 +3,7 @@ package kitchen
 import (
 	"reflect"
 	"testing"
+	"time"
 )
 
 func TestSlugify(t *testing.T) {
@@ -136,5 +137,67 @@ func TestDeduplicateIDs(t *testing.T) {
 	want := []int64{3, 1, 2}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("deduplicateIDs = %v, want %v", got, want)
+	}
+}
+
+func TestKitchenIsProfileComplete(t *testing.T) {
+	now := time.Now().UTC()
+	var nilKitchen *Kitchen
+	if nilKitchen.IsProfileComplete() {
+		t.Fatal("nil kitchen should not report profile complete")
+	}
+	if (&Kitchen{}).IsProfileComplete() {
+		t.Fatal("kitchen without profile_completed_at should not report profile complete")
+	}
+	if !(&Kitchen{ProfileCompletedAt: &now}).IsProfileComplete() {
+		t.Fatal("kitchen with profile_completed_at should report profile complete")
+	}
+}
+
+func TestBuildKitchenUpdateClausesWithProfileCompleted(t *testing.T) {
+	name := "Mama Put"
+	address := "14 Admiralty Way"
+	clauses, args := buildKitchenUpdateClauses(UpdateParams{
+		Name:                 &name,
+		Address:              &address,
+		MarkProfileCompleted: true,
+	})
+
+	wantClauses := []string{
+		"name = $1",
+		"address = $2",
+		"profile_completed_at = COALESCE(profile_completed_at, NOW())",
+	}
+	if !reflect.DeepEqual(clauses, wantClauses) {
+		t.Fatalf("clauses = %v, want %v", clauses, wantClauses)
+	}
+	if len(args) != 2 {
+		t.Fatalf("len(args) = %d, want 2", len(args))
+	}
+}
+
+func TestReplacedPhotoPaths(t *testing.T) {
+	strPtr := func(s string) *string { return &s }
+
+	before := &Kitchen{
+		CoverPhoto:   strPtr("storage/kitchens/covers/old.jpg"),
+		ProfilePhoto: strPtr("storage/kitchens/profiles/old.jpg"),
+	}
+	after := &Kitchen{
+		CoverPhoto:   strPtr("storage/kitchens/covers/new.jpg"),
+		ProfilePhoto: strPtr("storage/kitchens/profiles/old.jpg"),
+	}
+
+	got := replacedPhotoPaths(before, after)
+	want := []string{"storage/kitchens/covers/old.jpg"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("replacedPhotoPaths = %v, want %v", got, want)
+	}
+
+	cleared := &Kitchen{}
+	got = replacedPhotoPaths(before, cleared)
+	want = []string{"storage/kitchens/covers/old.jpg", "storage/kitchens/profiles/old.jpg"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("replacedPhotoPaths(cleared) = %v, want %v", got, want)
 	}
 }

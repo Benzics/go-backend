@@ -12,6 +12,7 @@ type Handlers struct {
 	Auth              *AuthHandler
 	PasswordReset     *PasswordResetHandler
 	EmailVerification *EmailVerificationHandler
+	KitchenProfile    *KitchenProfileHandler
 	AppConfig         *AppConfigHandler
 }
 
@@ -53,6 +54,12 @@ func RegisterRoutes(r chi.Router, opts RouteOptions) {
 			if opts.Handlers.EmailVerification != nil {
 				r.Post("/email/verification-code", opts.Handlers.EmailVerification.SendCode)
 				r.Post("/email/verify", opts.Handlers.EmailVerification.Verify)
+			}
+
+			if opts.Handlers.KitchenProfile != nil {
+				r.Get("/kitchen", opts.Handlers.KitchenProfile.Show)
+				r.Post("/kitchen/profile", opts.Handlers.KitchenProfile.Update)
+				r.Put("/kitchen/profile", opts.Handlers.KitchenProfile.Update)
 			}
 
 			if opts.Handlers.AppConfig != nil {

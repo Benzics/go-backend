@@ -24,12 +24,12 @@ const (
 const kitchenSelectColumns = `
 	k.id, k.user_id, k.name, k.slug, k.description, k.address, k.city, k.state,
 	k.latitude::text, k.longitude::text, k.cover_photo, k.profile_photo, k.is_active,
-	k.created_at, k.updated_at`
+	k.profile_completed_at, k.created_at, k.updated_at`
 
 const kitchenReturningColumns = `
 	id, user_id, name, slug, description, address, city, state,
 	latitude::text, longitude::text, cover_photo, profile_photo, is_active,
-	created_at, updated_at`
+	profile_completed_at, created_at, updated_at`
 
 const ownerSelectColumns = `
 	u.id, u.name, u.email, u.phone, u.email_verified_at, u.role, u.status,
@@ -155,6 +155,25 @@ func (r *Repository) FindBySlug(ctx context.Context, slug string) (*Kitchen, err
 	}
 	k.Audits = &audits
 
+	return k, nil
+}
+
+// FindByUserID returns the primary kitchen belonging to the given vendor user.
+func (r *Repository) FindByUserID(ctx context.Context, userID int64) (*Kitchen, error) {
+	k, err := scanKitchen(r.db.QueryRow(ctx,
+		`SELECT `+kitchenReturningColumns+`
+		 FROM kitchens
+		 WHERE user_id = $1
+		 ORDER BY id ASC
+		 LIMIT 1`,
+		userID,
+	))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("find kitchen by user id: %w", err)
+	}
 	return k, nil
 }
 
@@ -308,17 +327,18 @@ func (r *Repository) Create(ctx context.Context, params CreateParams, audit Audi
 }
 
 type UpdateParams struct {
-	UserID       *int64
-	Name         *string
-	Description  NullableField[string]
-	Address      *string
-	City         NullableField[string]
-	State        NullableField[string]
-	Latitude     NullableField[string]
-	Longitude    NullableField[string]
-	CoverPhoto   NullableField[string]
-	ProfilePhoto NullableField[string]
-	IsActive     *bool
+	UserID               *int64
+	Name                 *string
+	Description          NullableField[string]
+	Address              *string
+	City                 NullableField[string]
+	State                NullableField[string]
+	Latitude             NullableField[string]
+	Longitude            NullableField[string]
+	CoverPhoto           NullableField[string]
+	ProfilePhoto         NullableField[string]
+	IsActive             *bool
+	MarkProfileCompleted bool
 }
 
 func (r *Repository) Update(ctx context.Context, slug string, params UpdateParams, audit AuditMetadata) (*Kitchen, error) {
@@ -389,6 +409,71 @@ func (r *Repository) Update(ctx context.Context, slug string, params UpdateParam
 
 	updated.User = owner
 	return updated, nil
+}
+
+// UpdateByUserID updates the primary kitchen belonging to userID and returns the updated kitchen
+// along with any replaced or removed photo storage paths for post-commit cleanup.
+func (r *Repository) UpdateByUserID(ctx context.Context, userID int64, params UpdateParams, audit AuditMetadata) (*Kitchen, []string, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("begin update vendor kitchen tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	existing, err := scanKitchen(tx.QueryRow(ctx,
+		`SELECT `+kitchenReturningColumns+`
+		 FROM kitchens
+		 WHERE user_id = $1
+		 ORDER BY id ASC
+		 LIMIT 1
+		 FOR UPDATE`,
+		userID,
+	))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("find vendor kitchen for update: %w", err)
+	}
+
+	setClauses, args := buildKitchenUpdateClauses(params)
+	if len(setClauses) == 0 {
+		return existing, nil, nil
+	}
+
+	setClauses = append(setClauses, "updated_at = NOW()")
+	args = append(args, existing.ID)
+	query := fmt.Sprintf(
+		`UPDATE kitchens SET %s WHERE id = $%d RETURNING %s`,
+		strings.Join(setClauses, ", "),
+		len(args),
+		kitchenReturningColumns,
+	)
+
+	updated, err := scanKitchen(tx.QueryRow(ctx, query, args...))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("update vendor kitchen: %w", err)
+	}
+
+	if audit.UserID == nil {
+		uid := userID
+		audit.UserID = &uid
+	}
+	oldValues, newValues := diffKitchenAudit(existing, updated)
+	if len(newValues) > 0 {
+		if err := insertAudit(ctx, tx, "updated", updated.ID, oldValues, newValues, audit); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, nil, fmt.Errorf("commit update vendor kitchen tx: %w", err)
+	}
+
+	return updated, replacedPhotoPaths(existing, updated), nil
 }
 
 func (r *Repository) Delete(ctx context.Context, slug string, audit AuditMetadata) error {
@@ -561,19 +646,20 @@ func nullableText(value string, maxLen int) *string {
 
 func kitchenAuditSnapshot(k *Kitchen) map[string]any {
 	return map[string]any{
-		"id":            k.ID,
-		"user_id":       k.UserID,
-		"name":          k.Name,
-		"slug":          derefOrNil(k.Slug),
-		"description":   derefOrNil(k.Description),
-		"address":       k.Address,
-		"city":          derefOrNil(k.City),
-		"state":         derefOrNil(k.State),
-		"latitude":      derefOrNil(k.Latitude),
-		"longitude":     derefOrNil(k.Longitude),
-		"cover_photo":   derefOrNil(k.CoverPhoto),
-		"profile_photo": derefOrNil(k.ProfilePhoto),
-		"is_active":     k.IsActive,
+		"id":                   k.ID,
+		"user_id":              k.UserID,
+		"name":                 k.Name,
+		"slug":                 derefOrNil(k.Slug),
+		"description":          derefOrNil(k.Description),
+		"address":              k.Address,
+		"city":                 derefOrNil(k.City),
+		"state":                derefOrNil(k.State),
+		"latitude":             derefOrNil(k.Latitude),
+		"longitude":            derefOrNil(k.Longitude),
+		"cover_photo":          derefOrNil(k.CoverPhoto),
+		"profile_photo":        derefOrNil(k.ProfilePhoto),
+		"is_active":            k.IsActive,
+		"profile_completed_at": derefTimeOrNil(k.ProfileCompletedAt),
 	}
 }
 
@@ -603,6 +689,28 @@ func derefOrNil(s *string) any {
 		return nil
 	}
 	return *s
+}
+
+func derefTimeOrNil(t *time.Time) any {
+	if t == nil {
+		return nil
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+func replacedPhotoPaths(before, after *Kitchen) []string {
+	var paths []string
+	if before.CoverPhoto != nil && *before.CoverPhoto != "" {
+		if after.CoverPhoto == nil || *after.CoverPhoto != *before.CoverPhoto {
+			paths = append(paths, *before.CoverPhoto)
+		}
+	}
+	if before.ProfilePhoto != nil && *before.ProfilePhoto != "" {
+		if after.ProfilePhoto == nil || *after.ProfilePhoto != *before.ProfilePhoto {
+			paths = append(paths, *before.ProfilePhoto)
+		}
+	}
+	return paths
 }
 
 func buildKitchenUpdateClauses(params UpdateParams) ([]string, []any) {
@@ -651,6 +759,9 @@ func buildKitchenUpdateClauses(params UpdateParams) ([]string, []any) {
 	if params.IsActive != nil {
 		add("is_active", *params.IsActive)
 	}
+	if params.MarkProfileCompleted {
+		setClauses = append(setClauses, "profile_completed_at = COALESCE(profile_completed_at, NOW())")
+	}
 
 	return setClauses, args
 }
@@ -687,7 +798,7 @@ func scanKitchen(row pgx.Row) (*Kitchen, error) {
 	err := row.Scan(
 		&k.ID, &k.UserID, &k.Name, &k.Slug, &k.Description, &k.Address, &k.City, &k.State,
 		&k.Latitude, &k.Longitude, &k.CoverPhoto, &k.ProfilePhoto, &k.IsActive,
-		&k.CreatedAt, &k.UpdatedAt,
+		&k.ProfileCompletedAt, &k.CreatedAt, &k.UpdatedAt,
 	)
 	if err != nil {
 		return nil, err
@@ -703,7 +814,7 @@ func scanKitchenWithUser(row pgx.Row) (*Kitchen, error) {
 	err := row.Scan(
 		&k.ID, &k.UserID, &k.Name, &k.Slug, &k.Description, &k.Address, &k.City, &k.State,
 		&k.Latitude, &k.Longitude, &k.CoverPhoto, &k.ProfilePhoto, &k.IsActive,
-		&k.CreatedAt, &k.UpdatedAt,
+		&k.ProfileCompletedAt, &k.CreatedAt, &k.UpdatedAt,
 		&u.ID, &u.Name, &u.Email, &u.Phone, &u.EmailVerifiedAt, &u.Role, &u.Status,
 		&u.DeliveryStatus, &u.OnboardingComplete, &u.CreatedAt, &u.UpdatedAt,
 	)

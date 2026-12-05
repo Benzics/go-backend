@@ -190,6 +190,14 @@ func run() error {
 		return err
 	}
 
+	vendorKitchenProfileHandler, err := vendors.NewKitchenProfileHandler(vendors.KitchenProfileHandlerOptions{
+		Kitchens: kitchens,
+		Images:   localStorage,
+	})
+	if err != nil {
+		return err
+	}
+
 	vendorAppConfigHandler, err := vendors.NewAppConfigHandler(vendors.AppConfigHandlerOptions{
 		Config: settings,
 	})
@@ -216,6 +224,7 @@ func run() error {
 			Auth:              vendorAuthHandler,
 			PasswordReset:     vendorPasswordResetHandler,
 			EmailVerification: vendorEmailVerificationHandler,
+			KitchenProfile:    vendorKitchenProfileHandler,
 			AppConfig:         vendorAppConfigHandler,
 		},
 		Storage:            localStorage.HTTPHandler(),

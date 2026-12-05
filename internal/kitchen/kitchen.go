@@ -28,23 +28,29 @@ type NullableField[T any] struct {
 }
 
 type Kitchen struct {
-	ID           int64      `json:"id"`
-	UserID       int64      `json:"user_id"`
-	Name         string     `json:"name"`
-	Slug         *string    `json:"slug"`
-	Description  *string    `json:"description"`
-	Address      string     `json:"address"`
-	City         *string    `json:"city"`
-	State        *string    `json:"state"`
-	Latitude     *string    `json:"latitude"`
-	Longitude    *string    `json:"longitude"`
-	CoverPhoto   *string    `json:"cover_photo"`
-	ProfilePhoto *string    `json:"profile_photo"`
-	IsActive     bool       `json:"is_active"`
-	CreatedAt    time.Time  `json:"created_at"`
-	UpdatedAt    time.Time  `json:"updated_at"`
-	User         *user.User `json:"user,omitempty"`
-	Audits       *[]Audit   `json:"audits,omitempty"`
+	ID                 int64      `json:"id"`
+	UserID             int64      `json:"user_id"`
+	Name               string     `json:"name"`
+	Slug               *string    `json:"slug"`
+	Description        *string    `json:"description"`
+	Address            string     `json:"address"`
+	City               *string    `json:"city"`
+	State              *string    `json:"state"`
+	Latitude           *string    `json:"latitude"`
+	Longitude          *string    `json:"longitude"`
+	CoverPhoto         *string    `json:"cover_photo"`
+	ProfilePhoto       *string    `json:"profile_photo"`
+	IsActive           bool       `json:"is_active"`
+	ProfileCompletedAt *time.Time `json:"profile_completed_at"`
+	CreatedAt          time.Time  `json:"created_at"`
+	UpdatedAt          time.Time  `json:"updated_at"`
+	User               *user.User `json:"user,omitempty"`
+	Audits             *[]Audit   `json:"audits,omitempty"`
+}
+
+// IsProfileComplete reports whether the kitchen has completed its onboarding profile.
+func (k *Kitchen) IsProfileComplete() bool {
+	return k != nil && k.ProfileCompletedAt != nil
 }
 
 type Audit struct {
